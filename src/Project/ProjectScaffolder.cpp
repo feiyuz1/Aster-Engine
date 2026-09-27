@@ -5,7 +5,6 @@
 #include "MiniEngine/ECS/SceneSerializer.hpp"
 #include "MiniEngine/Project/Project.hpp"
 
-#include <cctype>
 #include <fstream>
 #include <sstream>
 #include <vector>
@@ -18,10 +17,13 @@ namespace fs = std::filesystem;
 
 bool ValidName(const std::string &name)
 {
-    if (name.empty() || !std::isalpha(static_cast<unsigned char>(name.front())))
+    const auto letter = [](const char character) {
+        return (character >= 'A' && character <= 'Z') || (character >= 'a' && character <= 'z');
+    };
+    if (name.empty() || !letter(name.front()))
         return false;
-    for (const unsigned char character : name)
-        if (!std::isalnum(character) && character != '_')
+    for (const char character : name)
+        if (!letter(character) && (character < '0' || character > '9') && character != '_')
             return false;
     return true;
 }
@@ -181,7 +183,7 @@ std::string ReadmeSource(const std::string &name)
 {
     return "# " + name + "\n\n"
            "在 TinyEngine 编辑器中打开 `" + name + ".tinyproject` 编辑场景。\n\n"
-           "项目代码在 `src/Game.cpp`：`OnInitialize` 找到 Player，`OnUpdate` 读取输入并移动它。"
+           "项目代码在 `src/Game.cpp`：`OnInitialize` 找到 Player，`OnUpdate` 读取输入并移动它。\n\n"
            "修改代码后，在生成的 Visual Studio 解决方案中构建并运行 `" + name + "`。"
            "当前编辑器的 Play 不加载项目 C++ 代码。\n\n"
            "命令行运行：`build/Release/" + name + ".exe " + name + ".tinyproject`。\n";
@@ -207,6 +209,9 @@ ProjectOperationResult ProjectScaffolder::ValidateExisting(const fs::path &proje
         return {false, {}, "项目素材目录不存在。"};
     if (!fs::is_regular_file(settings.Resolve(settings.startupScene)))
         return {false, {}, "项目启动场景不存在。"};
+    World startupWorld;
+    if (!SceneSerializer::Load(startupWorld, settings.Resolve(settings.startupScene)))
+        return {false, {}, "项目启动场景无法读取。"};
     if (!settings.inputBindings.empty() && !fs::is_regular_file(settings.Resolve(settings.inputBindings)))
         return {false, {}, "项目输入配置不存在。"};
     return {true, fs::absolute(projectFile).lexically_normal(), {}};
