@@ -121,6 +121,7 @@ add_library(tinyengine STATIC
     src/Localization/Localization.cpp
     src/Gameplay/Gameplay.cpp
     src/Project/Project.cpp
+    src/Project/ProjectScaffolder.cpp
     src/Project/ProjectPackager.cpp
     src/Plugin/PluginManager.cpp
     src/Build/TargetPlatform.cpp
