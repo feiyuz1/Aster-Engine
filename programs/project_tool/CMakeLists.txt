@@ -8,6 +8,7 @@ if(NOT WIN32)
     return()
 endif()
 get_filename_component(TINYENGINE_TOOL_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+include("${TINYENGINE_TOOL_ROOT}/cmake/ApplicationIcon.cmake")
 add_library(tinyengine_project_tool_services STATIC
     "${TINYENGINE_TOOL_ROOT}/src/project/sdk_paths.cpp"
     "${TINYENGINE_TOOL_ROOT}/src/project/solution_generator.cpp"
@@ -17,6 +18,7 @@ target_compile_features(tinyengine_project_tool_services PUBLIC cxx_std_20)
 target_compile_definitions(tinyengine_project_tool_services PRIVATE TINYENGINE_CMAKE_EXECUTABLE="${CMAKE_COMMAND}")
 target_link_libraries(tinyengine_project_tool_services PUBLIC advapi32 shell32)
 add_executable(tinyengine_project_tool WIN32 main.cpp)
+tinyengine_set_application_icon(tinyengine_project_tool)
 target_link_libraries(tinyengine_project_tool PRIVATE tinyengine_project_tool_services user32)
 set_target_properties(tinyengine_project_tool PROPERTIES OUTPUT_NAME TinyEngineProjectTool FOLDER programs)
 if(MSVC)

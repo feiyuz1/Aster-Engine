@@ -17,6 +17,7 @@ target_link_libraries(tinyengine_package_tool PRIVATE tinyengine)
 add_executable(tinyengine_commandlet commandlet/commandlet.cpp)
 target_link_libraries(tinyengine_commandlet PRIVATE tinyengine)
 foreach(target tinyengine_asset_tool tinyengine_scene_tool tinyengine_package_tool tinyengine_commandlet)
+    tinyengine_set_application_icon(${target})
     set_target_properties(${target} PROPERTIES FOLDER programs RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 endforeach()
 

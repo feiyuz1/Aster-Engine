@@ -1,0 +1,2 @@
+// Windows Explorer and SDL use the first embedded icon for the application.
+1 ICON "aster-engine.ico"

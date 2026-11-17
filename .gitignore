@@ -46,6 +46,7 @@
 # 引擎基础素材
 !/assets/
 /assets/*
+!/assets/branding/
 !/assets/Demo.scene
 !/assets/Demo.scene.meta
 !/assets/default.input
