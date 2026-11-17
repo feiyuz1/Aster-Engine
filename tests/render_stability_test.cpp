@@ -623,6 +623,38 @@ int main(int argc, char** argv)
     }
     std::cout << "Sloped history contributions: " << accumulatedSlopePixels << '\n';
     check(accumulatedSlopePixels > 30, "TAA accumulates valid sloped-surface history with real projection jitter");
+    // A stationary stripe must stay on the output pixel grid throughout the Halton cycle.
+    // Merely checking that history contributes also accepts history that follows raster jitter.
+    double minimumStripeCenter = 1e20, maximumStripeCenter = -1e20;
+    bool stripeVisible = true;
+    for (int frameIndex = 0; frameIndex < 80; ++frameIndex)
+    {
+        gpuRenderer.renderFrame(gpuWorld);
+        if (frameIndex < 64)
+            continue;
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(glDevice->getSceneColorTexture()));
+        glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+        double redEnergy = 0.0, redPosition = 0.0;
+        for (int y = 55; y < 89; ++y)
+            for (int x = 120; x < 136; ++x)
+            {
+                const auto index = (y * 256 + x) * 4;
+                const int weight = std::max(0, int(pixels[index]) - int(pixels[index + 1]));
+                redEnergy += weight;
+                redPosition += (x + 0.5) * weight;
+            }
+        stripeVisible = stripeVisible && redEnergy > 100.0;
+        if (redEnergy > 0.0)
+        {
+            const double center = redPosition / redEnergy;
+            minimumStripeCenter = std::min(minimumStripeCenter, center);
+            maximumStripeCenter = std::max(maximumStripeCenter, center);
+        }
+    }
+    check(stripeVisible, "stationary TAA stripe remains visible");
+    std::cout << "Stationary TAA stripe displacement: " << maximumStripeCenter - minimumStripeCenter << " pixels\n";
+    check(maximumStripeCenter - minimumStripeCenter < 0.2,
+          "TAA keeps a stationary sloped stripe stable across projection jitter samples");
     // Pixel-art output uses a fixed sampling grid. Subpixel projection jitter must not
     // turn a stationary edge into a different three-pixel block on every frame.
     glDevice->setRetroPostProcess(true, 3.0f, 32.0f);

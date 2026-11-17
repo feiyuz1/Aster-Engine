@@ -593,6 +593,7 @@ void testTextures(SdlVulkanRenderDevice& device, RenderItem item, const GlRefere
     check(mip.z > .99f && mip.x < .01f && mip.y < .01f,
           "DDS material samples the supplied second mip instead of clamping to its red base level");
 }
+void postProcess(SdlVulkanRenderDevice& device);
 void testParticles(SdlVulkanRenderDevice& device, RenderItem item)
 {
     Particle cpu;
@@ -655,6 +656,33 @@ void testParticles(SdlVulkanRenderDevice& device, RenderItem item)
     device.beginFrame(view());
     device.drawGpuParticles({emitter});
     check(close(pixel(device.readHdrAttachment()).z, 0), "GPU particles outside their lifetime discard all fragments");
+    finish(device);
+
+    // Static billboards need the same raster-jitter velocity as static mesh geometry.
+    // Resolve removes that component globally; writing zero would introduce false motion.
+    device.beginFrame(view());
+    postProcess(device);
+    finish(device);
+    auto jittered = view();
+    jittered.temporalJitter = {.25f / size, -.25f / size};
+    jittered.projection.at(0, 2) += jittered.temporalJitter.x * 2;
+    jittered.projection.at(1, 2) += jittered.temporalJitter.y * 2;
+    cpu.position.z = .2f;
+    device.beginFrame(jittered);
+    device.drawParticles({cpu});
+    const auto cpuVelocity = pixel(device.readHdrAttachment(1));
+    std::cout << "CPU particle jitter velocity: " << cpuVelocity.x << ',' << cpuVelocity.y << '\n';
+    check(close(cpuVelocity.x, -.25f / size, .00001f) && close(cpuVelocity.y, .25f / size, .00001f),
+          "stationary CPU particle velocity includes projection jitter for temporal resolve");
+    finish(device);
+    emitter.elapsedTime = 0;
+    emitter.settings.lifetime = 2;
+    device.beginFrame(jittered);
+    device.drawGpuParticles({emitter});
+    const auto gpuVelocity = pixel(device.readHdrAttachment(1));
+    std::cout << "GPU particle jitter velocity: " << gpuVelocity.x << ',' << gpuVelocity.y << '\n';
+    check(close(gpuVelocity.x, -.25f / size, .00001f) && close(gpuVelocity.y, .25f / size, .00001f),
+          "stationary GPU particle velocity includes projection jitter for temporal resolve");
     finish(device);
 }
 void testShadows(SdlVulkanRenderDevice& device, RenderItem item)
@@ -877,6 +905,43 @@ void testEnabledEffects(SdlVulkanRenderDevice& device, RenderItem item)
     reset.projection.at(1, 2) += reset.temporalJitter.y * 2;
     check(capture(reset, {red, left, right}) == references.front(),
           "TAA history reset restores the independent first-frame image");
+    auto previous = reset.projection * reset.view;
+    double minimumStripeCenter = 1e20, maximumStripeCenter = -1e20;
+    bool stripeVisible = true;
+    for (int frame = 0; frame < 80; ++frame)
+    {
+        auto v = view();
+        const auto sample = jitter[(frame + 1) % jitter.size()];
+        v.temporalJitter = {sample.x / size, sample.y / size};
+        v.projection.at(0, 2) += v.temporalJitter.x * 2;
+        v.projection.at(1, 2) += v.temporalJitter.y * 2;
+        v.previousViewProjection = previous;
+        v.resetTemporalHistory = false;
+        previous = v.projection * v.view;
+        const auto pixels = capture(v, {red, left, right});
+        if (frame < 64)
+            continue;
+        double redEnergy = 0.0, redPosition = 0.0;
+        for (int y = 16; y < 48; ++y)
+            for (int x = 24; x < 40; ++x)
+            {
+                const auto index = (y * size + x) * 4;
+                const int weight = std::max(0, int(pixels[index]) - int(pixels[index + 1]));
+                redEnergy += weight;
+                redPosition += (x + 0.5) * weight;
+            }
+        stripeVisible = stripeVisible && redEnergy > 100.0;
+        if (redEnergy > 0.0)
+        {
+            const double center = redPosition / redEnergy;
+            minimumStripeCenter = std::min(minimumStripeCenter, center);
+            maximumStripeCenter = std::max(maximumStripeCenter, center);
+        }
+    }
+    check(stripeVisible, "stationary Vulkan TAA stripe remains visible");
+    std::cout << "Stationary Vulkan TAA stripe displacement: " << maximumStripeCenter - minimumStripeCenter << " pixels\n";
+    check(maximumStripeCenter - minimumStripeCenter < 0.2,
+          "Vulkan TAA keeps a stationary sloped stripe stable across projection jitter samples");
     device.setTaaEnabled(false);
 }
 void testStandaloneShaderValidation(SdlVulkanRenderDevice& device)

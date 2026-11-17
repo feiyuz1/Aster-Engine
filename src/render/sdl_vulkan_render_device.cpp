@@ -170,6 +170,7 @@ struct SdlVulkanRenderDevice::Impl
     std::uint64_t generation = 0;
     std::uint64_t frameSerial = 0;
     int temporal = 0;
+    Vec2 historyJitter{};
     FrameView frame;
     MaterialTemplateSources templates;
     Image hdr, ambient, depth, velocity, color, retroColor, gtaoImage, gtaoRaw;
@@ -1533,6 +1534,8 @@ void SdlVulkanRenderDevice::executePostProcess(PostProcessPass pass)
         UniformValues u;
         value(u, "uInverseResolution", Vec2{1.f / p.width, 1.f / p.height});
         value(u, "uHistoryValid", int(p.history));
+        value(u, "uJitterDelta", Vec2{p.frame.temporalJitter.x - p.historyJitter.x,
+                                    p.frame.temporalJitter.y - p.historyJitter.y});
         value(u, "uTaaEnabled", int(p.taa && p.frame.renderMode == ViewportRenderMode::Lit));
         value(u, "uReprojectDepth", p.frame.previousViewProjection * inverseViewProjection(p.frame));
         value(u, "uDepthRange", Vec2{p.frame.clusteredLights.nearPlane, p.frame.clusteredLights.farPlane});
@@ -1549,6 +1552,7 @@ void SdlVulkanRenderDevice::executePostProcess(PostProcessPass pass)
         p.fullscreen(kTaaFragmentShaderSource, std::move(u), std::move(r),
                      {&p.temporalColor[index], &p.temporalDepth[index]});
         p.temporal = index;
+        p.historyJitter = p.frame.temporalJitter;
         p.history = true;
     }
     else if (pass == PostProcessPass::ToneMap)
@@ -1604,6 +1608,8 @@ void SdlVulkanRenderDevice::drawParticles(const std::vector<Particle>& particles
         UniformValues u;
         value(u, "uParticleView", p.frame.view);
         value(u, "uParticleProjection", p.frame.projection);
+        value(u, "uParticleJitterVelocity", Vec2{p.historyJitter.x - p.frame.temporalJitter.x,
+                                               p.historyJitter.y - p.frame.temporalJitter.y});
         value(u, "uHasParticleTexture", int(!batch.first.empty()));
         Resources r;
         r["uParticleTexture"].images = {p.uiTexture(batch.first)};
@@ -1638,6 +1644,8 @@ void SdlVulkanRenderDevice::drawGpuParticles(const std::vector<GpuParticleEmitte
         UniformValues u;
         value(u, "uParticleView", p.frame.view);
         value(u, "uParticleProjection", p.frame.projection);
+        value(u, "uParticleJitterVelocity", Vec2{p.historyJitter.x - p.frame.temporalJitter.x,
+                                               p.historyJitter.y - p.frame.temporalJitter.y});
         value(u, "uEmitterPosition", emitter.position);
         value(u, "uEmitterGravity", s.gravity);
         value(u, "uEmitterStartColor", s.startColor);

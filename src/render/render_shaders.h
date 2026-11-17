@@ -239,6 +239,7 @@ constexpr const char* kTaaFragmentShaderSource = R"GLSL(
             uniform sampler2D uBloom3;
             uniform sampler2D uBloom4;
             uniform vec2 uInverseResolution;
+            uniform vec2 uJitterDelta;
             uniform int uHistoryValid;
             uniform int uTaaEnabled;
             layout(location = 0) out vec4 outColor;
@@ -328,8 +329,12 @@ constexpr const char* kTaaFragmentShaderSource = R"GLSL(
                     outColor = vec4(current, 1.0);
                     return;
                 }
-                vec2 velocity = texture(uVelocity, vUv).rg;
+                // Projection jitter shifts raster UV by -temporalJitter. History color
+                // accumulates on a fixed output grid, so only real motion may move it.
+                vec2 velocity = texture(uVelocity, vUv).rg + uJitterDelta;
                 vec2 historyUv = vUv - velocity;
+                // History depth is the previous raw raster sample, before accumulation.
+                vec2 historyDepthUv = historyUv + uJitterDelta;
                 vec4 previousClip = uReprojectDepth * vec4(vUv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
                 if (any(lessThan(historyUv, vec2(0.0))) || any(greaterThan(historyUv, vec2(1.0))) ||
                     depth >= 0.999999 || previousClip.w <= 0.0)
@@ -360,7 +365,7 @@ constexpr const char* kTaaFragmentShaderSource = R"GLSL(
                         ivec2 pixel = clamp(historyBase + ivec2(x, y), ivec2(0), historySize - 1);
                         float previousDepth = texelFetch(uHistoryDepth, pixel, 0).r;
                         vec2 tapUv = (vec2(pixel) + 0.5) / vec2(historySize);
-                        float tapDepth = expectedDepth + dot(depthGradient, tapUv - historyUv);
+                        float tapDepth = expectedDepth + dot(depthGradient, tapUv - historyDepthUv);
                         if (tapDepth < 0.0 || tapDepth > 1.0 || previousDepth >= 0.999999 ||
                             abs(LinearDepth(previousDepth) - LinearDepth(tapDepth)) > depthTolerance) continue;
                         float weight = (x == 0 ? 1.0 - fraction.x : fraction.x) * (y == 0 ? 1.0 - fraction.y : fraction.y);
@@ -613,8 +618,9 @@ constexpr const char* kParticleFragmentShaderSource = R"GLSL(
             in vec4 vParticleColor;
             uniform sampler2D uParticleTexture;
             uniform int uHasParticleTexture;
+            uniform vec2 uParticleJitterVelocity;
             layout(location = 0) out vec4 outColor;
-            layout(location = 1) out vec2 outVelocity;
+            layout(location = 1) out vec4 outVelocity;
             layout(location = 2) out vec4 outAmbient;
             void main()
             {
@@ -625,7 +631,8 @@ constexpr const char* kParticleFragmentShaderSource = R"GLSL(
                     if (distanceToCenter > 0.5) discard;
                     outColor = vec4(vParticleColor.rgb, vParticleColor.a * smoothstep(0.5, 0.35, distanceToCenter));
                 }
-                outVelocity = vec2(0.0);
+                // Velocity uses alpha blending too; supply alpha even for an RG target.
+                outVelocity = vec4(uParticleJitterVelocity, 0.0, 1.0);
                 outAmbient = vec4(0.0, 0.0, 0.0, outColor.a);
             }
         )GLSL";
@@ -680,8 +687,9 @@ constexpr const char* kGpuParticleFragmentShaderSource = R"GLSL(
             in vec4 vParticleColor;
             uniform sampler2D uParticleTexture;
             uniform int uHasParticleTexture;
+            uniform vec2 uParticleJitterVelocity;
             layout(location = 0) out vec4 outColor;
-            layout(location = 1) out vec2 outVelocity;
+            layout(location = 1) out vec4 outVelocity;
             layout(location = 2) out vec4 outAmbient;
             void main()
             {
@@ -693,7 +701,8 @@ constexpr const char* kGpuParticleFragmentShaderSource = R"GLSL(
                     if (distanceToCenter > 0.5) discard;
                     outColor = vec4(vParticleColor.rgb, vParticleColor.a * smoothstep(0.5, 0.35, distanceToCenter));
                 }
-                outVelocity = vec2(0.0);
+                // Velocity uses alpha blending too; supply alpha even for an RG target.
+                outVelocity = vec4(uParticleJitterVelocity, 0.0, 1.0);
                 outAmbient = vec4(0.0, 0.0, 0.0, outColor.a);
             }
         )GLSL";

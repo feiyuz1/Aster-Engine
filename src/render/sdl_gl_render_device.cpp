@@ -179,6 +179,7 @@ struct SdlGlRenderDevice::Impl
     std::array<GLuint, 2> taaTextures{};
     std::array<GLuint, 2> taaDepthTextures{};
     int temporalTextureIndex = 0;
+    Vec2 historyJitter{};
     std::array<GLuint, FrameView::kMaxShadowCascades> shadowFramebuffers{}, shadowDepths{};
     int shadowResolution = FrameView::kShadowMapResolution;
     std::size_t activeShadowCascade = 0;
@@ -228,7 +229,8 @@ struct SdlGlRenderDevice::Impl
     GLint gtaoFilterSourceLocation = -1, gtaoFilterDepthLocation = -1, gtaoFilterInverseProjectionLocation = -1;
     GLint bloomSourceLocation = -1, bloomSourceTexelLocation = -1, bloomExtractLocation = -1;
     GLint taaSceneLocation = -1, taaVelocityLocation = -1, taaHistoryLocation = -1, taaGtaoLocation = -1,
-          taaInverseResolutionLocation = -1, taaHistoryValidLocation = -1, taaEnabledLocation = -1;
+          taaInverseResolutionLocation = -1, taaJitterDeltaLocation = -1, taaHistoryValidLocation = -1,
+          taaEnabledLocation = -1;
     GLint taaDepthLocation = -1, taaHistoryDepthLocation = -1, taaReprojectDepthLocation = -1,
           taaDepthRangeLocation = -1;
     GLint taaAmbientLocation = -1;
@@ -242,12 +244,12 @@ struct SdlGlRenderDevice::Impl
     GLint uiViewportLocation = -1, uiColorLocation = -1, uiTextureLocation = -1, uiHasTextureLocation = -1;
     GLint particleViewLocation = -1, particleProjectionLocation = -1, particlePositionLocation = -1,
           particleSizeLocation = -1, particleColorLocation = -1, particleTextureLocation = -1,
-          particleHasTextureLocation = -1;
+          particleHasTextureLocation = -1, particleJitterVelocityLocation = -1;
     GLint gpuParticleViewLocation = -1, gpuParticleProjectionLocation = -1, gpuEmitterPositionLocation = -1,
           gpuEmitterGravityLocation = -1, gpuEmitterStartColorLocation = -1, gpuEmitterEndColorLocation = -1,
           gpuEmitterParamsLocation = -1, gpuEmitterFlipbookLocation = -1, gpuEmitterTimeLocation = -1,
           gpuEmitterCapacityLocation = -1, gpuEmitterFpsLocation = -1, gpuParticleTextureLocation = -1,
-          gpuParticleHasTextureLocation = -1;
+          gpuParticleHasTextureLocation = -1, gpuParticleJitterVelocityLocation = -1;
     FileWatcher vertexShaderWatcher, fragmentShaderWatcher;
     std::unordered_map<std::string, FileWatcher> shaderDependencyWatchers;
     std::unordered_map<std::string, bool> shaderDependencyPresence;
@@ -996,6 +998,7 @@ struct SdlGlRenderDevice::Impl
         taaDepthRangeLocation = GetUniformLocation(taaProgram, "uDepthRange");
         taaGtaoLocation = GetUniformLocation(taaProgram, "uGtao");
         taaInverseResolutionLocation = GetUniformLocation(taaProgram, "uInverseResolution");
+        taaJitterDeltaLocation = GetUniformLocation(taaProgram, "uJitterDelta");
         taaHistoryValidLocation = GetUniformLocation(taaProgram, "uHistoryValid");
         taaEnabledLocation = GetUniformLocation(taaProgram, "uTaaEnabled");
         for (std::size_t index = 0; index < taaBloomLocations.size(); ++index)
@@ -1033,6 +1036,7 @@ struct SdlGlRenderDevice::Impl
         uiHasTextureLocation = GetUniformLocation(uiProgram, "uHasUiTexture");
         particleViewLocation = GetUniformLocation(particleProgram, "uParticleView");
         particleProjectionLocation = GetUniformLocation(particleProgram, "uParticleProjection");
+        particleJitterVelocityLocation = GetUniformLocation(particleProgram, "uParticleJitterVelocity");
         particlePositionLocation = GetUniformLocation(particleProgram, "uParticlePosition");
         particleSizeLocation = GetUniformLocation(particleProgram, "uParticleSize");
         particleColorLocation = GetUniformLocation(particleProgram, "uParticleColor");
@@ -1040,6 +1044,7 @@ struct SdlGlRenderDevice::Impl
         particleHasTextureLocation = GetUniformLocation(particleProgram, "uHasParticleTexture");
         gpuParticleViewLocation = GetUniformLocation(gpuParticleProgram, "uParticleView");
         gpuParticleProjectionLocation = GetUniformLocation(gpuParticleProgram, "uParticleProjection");
+        gpuParticleJitterVelocityLocation = GetUniformLocation(gpuParticleProgram, "uParticleJitterVelocity");
         gpuEmitterPositionLocation = GetUniformLocation(gpuParticleProgram, "uEmitterPosition");
         gpuEmitterGravityLocation = GetUniformLocation(gpuParticleProgram, "uEmitterGravity");
         gpuEmitterStartColorLocation = GetUniformLocation(gpuParticleProgram, "uEmitterStartColor");
@@ -2294,6 +2299,8 @@ void SdlGlRenderDevice::drawParticles(const std::vector<Particle>& particles)
     m_impl->UseProgram(m_impl->particleProgram);
     m_impl->UniformMatrix4fv(m_impl->particleViewLocation, 1, GL_FALSE, m_impl->view.view.Data());
     m_impl->UniformMatrix4fv(m_impl->particleProjectionLocation, 1, GL_FALSE, m_impl->view.projection.Data());
+    m_impl->Uniform2f(m_impl->particleJitterVelocityLocation, m_impl->historyJitter.x - m_impl->view.temporalJitter.x,
+                     m_impl->historyJitter.y - m_impl->view.temporalJitter.y);
     struct GpuParticleInstance
     {
         float positionSize[4];
@@ -2342,6 +2349,8 @@ void SdlGlRenderDevice::drawGpuParticles(const std::vector<GpuParticleEmitter>& 
     m_impl->UseProgram(m_impl->gpuParticleProgram);
     m_impl->UniformMatrix4fv(m_impl->gpuParticleViewLocation, 1, GL_FALSE, m_impl->view.view.Data());
     m_impl->UniformMatrix4fv(m_impl->gpuParticleProjectionLocation, 1, GL_FALSE, m_impl->view.projection.Data());
+    m_impl->Uniform2f(m_impl->gpuParticleJitterVelocityLocation, m_impl->historyJitter.x - m_impl->view.temporalJitter.x,
+                     m_impl->historyJitter.y - m_impl->view.temporalJitter.y);
     m_impl->BindVertexArray(m_impl->fullScreenVao);
     for (const auto& emitter : emitters)
     {
@@ -2499,6 +2508,8 @@ void SdlGlRenderDevice::executePostProcess(const PostProcessPass pass)
             bindTexture(static_cast<int>(4 + index), m_impl->bloomTextures[index], m_impl->taaBloomLocations[index]);
         m_impl->Uniform2f(m_impl->taaInverseResolutionLocation, 1.0f / std::max(1, m_impl->sceneWidth),
                           1.0f / std::max(1, m_impl->sceneHeight));
+        m_impl->Uniform2f(m_impl->taaJitterDeltaLocation, m_impl->view.temporalJitter.x - m_impl->historyJitter.x,
+                         m_impl->view.temporalJitter.y - m_impl->historyJitter.y);
         m_impl->Uniform1i(m_impl->taaHistoryValidLocation, m_impl->historyValid ? 1 : 0);
         m_impl->Uniform1i(m_impl->taaEnabledLocation,
                           m_impl->taaEnabled && m_impl->view.renderMode == ViewportRenderMode::Lit ? 1 : 0);
@@ -2507,6 +2518,7 @@ void SdlGlRenderDevice::executePostProcess(const PostProcessPass pass)
         const GLenum colorAttachment = GL_COLOR_ATTACHMENT0;
         m_impl->DrawBuffers(1, &colorAttachment);
         m_impl->temporalTextureIndex = writeIndex;
+        m_impl->historyJitter = m_impl->view.temporalJitter;
         m_impl->historyValid = true;
     }
     else if (pass == PostProcessPass::ToneMap)
