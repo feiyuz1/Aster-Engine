@@ -573,7 +573,7 @@ void Engine::Tick(const float rawDeltaTime)
         m_projectBridge.update(deltaTime);
         const float fixedStep = m_projectSettings.fixedStep;
         // 单帧按整数步数限额补步，超过预算的时间债丢弃；保留不足一步的余量。
-        constexpr std::uint32_t kMaxFixedStepsPerFrame = 4;
+        constexpr std::uint32_t kMaxFixedStepsPerFrame = 1;
         const auto fixedSteps = m_fixedAccumulator.advance(deltaTime, fixedStep, kMaxFixedStepsPerFrame);
         for (std::uint32_t stepIndex = 0; stepIndex < fixedSteps; ++stepIndex)
         {
