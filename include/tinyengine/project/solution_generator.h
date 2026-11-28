@@ -19,6 +19,8 @@ class SolutionGenerator
     static SolutionResult generate(const std::filesystem::path& projectDirectory,
                                    const std::filesystem::path& cmakeExecutable = "cmake",
                                    const std::filesystem::path& sdkRoot = {});
+    static SolutionResult generateEngine(const std::filesystem::path& engineDirectory,
+                                         const std::filesystem::path& cmakeExecutable = "cmake");
     static SolutionResult build(const std::filesystem::path& projectDirectory, const std::filesystem::path& sdkRoot,
                                 const std::string& configuration,
                                 const std::filesystem::path& cmakeExecutable = "cmake");

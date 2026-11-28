@@ -93,14 +93,21 @@ int Run(const std::vector<std::wstring>& args, const fs::path& executable)
     project = fs::absolute(project).lexically_normal();
     if (_wcsicmp(project.extension().c_str(), L".tinyproject") != 0 || !fs::is_regular_file(project))
         return report(false, L"请选择存在的 .tinyproject 文件：\n" + project.wstring(), quiet);
-    if (sdk.empty())
-        sdk = tinyengine::findProjectSdk(executable.parent_path());
+    const auto root = project.parent_path();
     tinyengine::SolutionResult result;
-    if (sdk.empty() || !fs::is_regular_file(sdk / "lib/cmake/TinyEngine/TinyEngineConfig.cmake"))
-        result.output = "未找到完整 SDK。请从安装目录 programs/project_tool 运行工具，或使用 --sdk-root。";
+    if (sdk.empty() && fs::is_regular_file(root / "Aster-Engine.tinyproject") &&
+        fs::is_regular_file(root / "CMakePresets.json"))
+        result = tinyengine::SolutionGenerator::generateEngine(root, cmake);
     else
-        result = tinyengine::SolutionGenerator::generate(project.parent_path(), cmake, sdk);
-    const auto logDirectory = project.parent_path() / "saved/ProjectTool";
+    {
+        if (sdk.empty())
+            sdk = tinyengine::findProjectSdk(executable.parent_path());
+        if (sdk.empty() || !fs::is_regular_file(sdk / "lib/cmake/TinyEngine/TinyEngineConfig.cmake"))
+            result.output = "未找到完整 SDK。请从安装目录 programs/project_tool 运行工具，或使用 --sdk-root。";
+        else
+            result = tinyengine::SolutionGenerator::generate(root, cmake, sdk);
+    }
+    const auto logDirectory = root / "saved/ProjectTool";
     fs::create_directories(logDirectory);
     const auto logPath = logDirectory / "GenerateSolution.log";
     std::ofstream log(logPath, std::ios::binary);

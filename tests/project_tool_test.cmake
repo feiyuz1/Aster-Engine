@@ -5,6 +5,38 @@ endif()
 string(RANDOM LENGTH 12 ALPHABET 0123456789abcdef suffix)
 file(TO_CMAKE_PATH "$ENV{TEMP}/TinyProjectTool-${suffix} 中文 path" qa)
 file(MAKE_DIRECTORY "${qa}/Game 中文")
+set(engine "${qa}/Engine 中文")
+file(MAKE_DIRECTORY "${engine}")
+file(WRITE "${engine}/Aster-Engine.tinyproject" "project.name=Aster-Engine\n")
+file(WRITE "${engine}/CMakeLists.txt" "cmake_minimum_required(VERSION 3.21)\nproject(Aster-Engine LANGUAGES NONE)\nset_property(GLOBAL PROPERTY USE_FOLDERS ON)\nset_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT Starter)\nadd_custom_target(Starter COMMAND \"\${CMAKE_COMMAND}\" -E touch \"\${CMAKE_BINARY_DIR}/started\")\nset_property(TARGET Starter PROPERTY FOLDER Tools)\n")
+file(MAKE_DIRECTORY "${engine}/cmake")
+set(engine_source "${CMAKE_CURRENT_LIST_DIR}/..")
+file(COPY "${engine_source}/cmake/PublishEngineSolution.cmake" DESTINATION "${engine}/cmake")
+file(WRITE "${engine}/CMakePresets.json" [=[
+{"version":3,"configurePresets":[{"name":"editor","generator":"Visual Studio 17 2022",
+"architecture":"x64","binaryDir":"${sourceDir}/intermediate/Build/Editor"}]}
+]=])
+execute_process(COMMAND "${TOOL}" --generate-project "${engine}/Aster-Engine.tinyproject" --quiet
+    RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE errors)
+if(NOT result EQUAL 0 OR NOT EXISTS "${engine}/Aster-Engine.sln" OR EXISTS "${engine}/build")
+    message(FATAL_ERROR "Generating the engine solution without an SDK failed: ${result}\n${output}\n${errors}")
+endif()
+file(READ "${engine}/Aster-Engine.sln" solution)
+string(FIND "${solution}" "\"intermediate\\Build\\Editor\\Starter.vcxproj\"" starter_path)
+if(starter_path LESS 0 OR NOT solution MATCHES "= \"Tools\", \"Tools\", ")
+    message(FATAL_ERROR "The root solution must reference the intermediate project and preserve solution folders")
+endif()
+set(batch_engine "${qa}/Batch 中文")
+file(MAKE_DIRECTORY "${batch_engine}")
+file(COPY "${engine}/CMakeLists.txt" "${engine}/CMakePresets.json" "${engine}/cmake"
+    "${engine_source}/generate_project_files.cmd" DESTINATION "${batch_engine}")
+get_filename_component(cmake_directory "${CMAKE_COMMAND}" DIRECTORY)
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env "PATH=${cmake_directory};$ENV{PATH}"
+    cmd.exe /d /c generate_project_files.cmd --no-pause WORKING_DIRECTORY "${batch_engine}"
+    RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE errors)
+if(NOT result EQUAL 0 OR NOT EXISTS "${batch_engine}/Aster-Engine.sln")
+    message(FATAL_ERROR "Generating the root solution with the batch script failed: ${result}\n${output}\n${errors}")
+endif()
 set(game "${qa}/Game 中文")
 file(WRITE "${game}/Game.tinyproject" "project.name=Game\n")
 file(WRITE "${game}/CMakeLists.txt" "cmake_minimum_required(VERSION 3.21)\nproject(ToolSmoke LANGUAGES NONE)\nfind_package(TinyEngine CONFIG REQUIRED)\nfile(WRITE \"\${CMAKE_BINARY_DIR}/selected-sdk.txt\" \"\${SELECTED_SDK}\")\n")

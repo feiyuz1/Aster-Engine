@@ -17,7 +17,11 @@ if errorlevel 1 (
 )
 
 echo Generating Aster-Engine Visual Studio 2022 project files...
-cmake.exe --preset editor
+if exist "intermediate\Build\Editor\CMakeCache.txt" (
+    cmake.exe -S . -B "intermediate\Build\Editor"
+) else (
+    cmake.exe --preset editor
+)
 set "generate_result=%errorlevel%"
 if not "%generate_result%"=="0" (
     echo.
@@ -25,15 +29,16 @@ if not "%generate_result%"=="0" (
     goto cleanup
 )
 
-if not exist "intermediate\Build\Editor\Aster-Engine.sln" (
-    echo ERROR: CMake did not produce the expected Aster-Engine.sln.
-    set "generate_result=1"
+cmake.exe -P "cmake\PublishEngineSolution.cmake"
+set "generate_result=%errorlevel%"
+if not "%generate_result%"=="0" (
+    echo ERROR: Failed to publish the solution in the engine directory.
     goto cleanup
 )
 
 echo.
 echo Project files generated successfully:
-echo   "%CD%\intermediate\Build\Editor\Aster-Engine.sln"
+echo   "%CD%\Aster-Engine.sln"
 echo Open the solution in Visual Studio to build and debug the engine.
 
 :cleanup

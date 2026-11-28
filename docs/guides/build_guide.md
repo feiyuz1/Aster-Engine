@@ -2,7 +2,11 @@
 
 ## 推荐构建入口
 
-Windows 下可直接双击仓库根目录的 `generate_project_files.cmd`，自动使用 `editor` 预设生成或更新引擎本体工程。完成后打开 `intermediate/Build/Editor/Aster-Engine.sln`，在 VS 2022 中选择 `Debug/x64`，将 `tinyengine_editor` 设为启动项目，即可编译和调试。脚本需要 CMake 3.21+ 位于 `PATH`，只生成工程，不执行 C++ 编译；窗口会保留生成结果和错误信息。自动化调用可传入 `--no-pause`，脚本会返回生成操作的退出码。
+Windows 下可直接双击仓库根目录的 `generate_project_files.cmd`，生成或更新引擎本体工程。首次生成使用 `editor` 预设，后续保留已有 CMake 构建选项。脚本需要 CMake 3.21+ 位于 `PATH`，只生成工程，不执行 C++ 编译；自动化调用可传入 `--no-pause`。
+
+首次构建编辑器后，也可运行 `intermediate/Build/Editor/ProjectSDK/programs/project_tool/TinyEngineProjectTool.exe` 注册右键菜单。之后右键 `Aster-Engine.tinyproject` →“生成 Visual Studio 工程”（Windows 11 先选“显示更多选项”），会更新同一个解决方案，并保留已有 CMake 构建选项。工具目录移动后，运行新位置的工具重新注册。
+
+打开仓库根目录的 `Aster-Engine.sln`，选 `Debug / x64`，按 F5 编译并启动 `tinyengine_editor`，自动打开仓库的 `Aster-Engine.tinyproject`。如果 VS 记住了旧启动项，右键 `tinyengine_editor` →“设为启动项目”。`.vcxproj`、CMake 缓存、EXE 和 PDB 仍在 `intermediate/Build/Editor` 中。
 
 Windows 安装 VS 2022 的 C++ 桌面开发和 CMake 后，在引擎根目录执行：
 

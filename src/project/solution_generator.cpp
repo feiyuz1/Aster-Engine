@@ -153,6 +153,31 @@ SolutionResult SolutionGenerator::generate(const fs::path& projectDirectory, con
 #endif
 }
 
+SolutionResult SolutionGenerator::generateEngine(const fs::path& engineDirectory, const fs::path& cmakeExecutable)
+{
+#ifdef _WIN32
+    const auto buildDirectory = engineDirectory / "intermediate/Build/Editor";
+    // The preset creates the default tree; keep an existing tree's local options.
+    const auto arguments = fs::is_regular_file(buildDirectory / "CMakeCache.txt")
+                               ? std::vector<std::wstring>{L"-S", engineDirectory.wstring(), L"-B", buildDirectory.wstring()}
+                               : std::vector<std::wstring>{L"--preset", L"editor"};
+    const auto cmake = findCMake(cmakeExecutable);
+    auto result = runProcess(engineDirectory, cmake, arguments);
+    if (!result.success)
+        return result;
+    const auto publish = runProcess(engineDirectory, cmake, {L"-P", L"cmake/PublishEngineSolution.cmake"});
+    result.success = publish.success;
+    result.output += publish.output;
+    if (result.success)
+        result.solutionFile = engineDirectory / "Aster-Engine.sln";
+    return result;
+#else
+    (void)engineDirectory;
+    (void)cmakeExecutable;
+    return {false, {}, "当前只支持在 Windows 上生成 Visual Studio 2022 工程。"};
+#endif
+}
+
 SolutionResult SolutionGenerator::build(const fs::path& projectDirectory, const fs::path& sdkRoot,
                                         const std::string& configuration, const fs::path& cmakeExecutable)
 {

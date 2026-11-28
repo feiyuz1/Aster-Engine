@@ -9,10 +9,12 @@ if(NOT WIN32)
 endif()
 get_filename_component(TINYENGINE_TOOL_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 include("${TINYENGINE_TOOL_ROOT}/cmake/ApplicationIcon.cmake")
+include("${TINYENGINE_TOOL_ROOT}/cmake/IdeHeaders.cmake")
 add_library(tinyengine_project_tool_services STATIC
     "${TINYENGINE_TOOL_ROOT}/src/project/sdk_paths.cpp"
     "${TINYENGINE_TOOL_ROOT}/src/project/solution_generator.cpp"
     shell_menu.cpp)
+tinyengine_add_ide_headers(tinyengine_project_tool_services "${CMAKE_CURRENT_SOURCE_DIR}")
 target_include_directories(tinyengine_project_tool_services PUBLIC "${TINYENGINE_TOOL_ROOT}/include" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(tinyengine_project_tool_services PUBLIC cxx_std_20)
 target_compile_definitions(tinyengine_project_tool_services PRIVATE TINYENGINE_CMAKE_EXECUTABLE="${CMAKE_COMMAND}")

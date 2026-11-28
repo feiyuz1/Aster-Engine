@@ -13,7 +13,7 @@ TinyEngineProjectTool --unregister [--quiet]
 TinyEngineProjectTool --help [--quiet]
 ```
 
-默认从工具安装位置向上查找 SDK。生成操作只调用 CMake 生成 `build/*.sln`，不会编译或加载项目 DLL；切换 SDK 时也更新缓存中的 `TinyEngine_DIR`。日志保存在项目 `saved/ProjectTool/GenerateSolution.log`。成功返回 0，参数、注册或生成失败返回非零。`--quiet` 禁止对话框，适合自动化。
+在引擎源码仓库中，生成入口是根目录的 `Aster-Engine.sln`。对独立游戏项目，工具默认从安装位置向上查找 SDK，生成 `build/*.sln`；切换 SDK 时也更新缓存中的 `TinyEngine_DIR`。生成工程不会编译或加载项目 DLL。日志保存在项目 `saved/ProjectTool/GenerateSolution.log`。成功返回 0，参数、注册或生成失败返回非零。`--quiet` 禁止对话框，适合自动化。
 
 菜单注册不更改默认打开方式，也不需要管理员权限。重复注册更新到当前安装位置；旧安装的工具不能注销已被新安装接管的菜单。
 

@@ -1,6 +1,7 @@
 # A project module links only this library, never the full engine or SDL/ImGui.
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
+include("${CMAKE_CURRENT_LIST_DIR}/IdeHeaders.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/ProjectSDKIdentity.cmake")
 
 if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
@@ -13,6 +14,7 @@ set(_tiny_sdk_cmake "${CMAKE_CURRENT_BINARY_DIR}/generated/sdk/cmake")
 file(MAKE_DIRECTORY "${_tiny_sdk_include}/tinyengine/project_sdk" "${_tiny_sdk_cmake}")
 
 add_library(tinyengine_project_sdk STATIC src/project_sdk/sdk_info.cpp src/project_sdk/project.cpp)
+tinyengine_add_ide_headers(tinyengine_project_sdk "${CMAKE_CURRENT_SOURCE_DIR}/include/tinyengine/project_sdk")
 add_library(tinyengine::project_sdk ALIAS tinyengine_project_sdk)
 set_target_properties(tinyengine_project_sdk PROPERTIES EXPORT_NAME project_sdk)
 target_compile_features(tinyengine_project_sdk PUBLIC cxx_std_20)

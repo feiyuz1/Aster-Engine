@@ -34,6 +34,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 include(cmake/ApplicationIcon.cmake)
+include(cmake/IdeHeaders.cmake)
 include(cmake/ProjectSDK.cmake)
 
 find_package(SDL2 CONFIG QUIET)
@@ -228,6 +229,8 @@ add_library(tinyengine STATIC
     src/runtime/engine.cpp
 )
 
+tinyengine_add_ide_headers(tinyengine "${CMAKE_CURRENT_SOURCE_DIR}/include")
+tinyengine_add_ide_headers(tinyengine "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_include_directories(tinyengine PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_compile_features(tinyengine PUBLIC cxx_std_20)
 target_sources(tinyengine PRIVATE src/render/sdl_window.cpp src/render/render_device_factory.cpp)
@@ -344,6 +347,13 @@ if(TINYENGINE_BUILD_EDITOR)
     target_include_directories(tinyengine_imgui PUBLIC ${TINYENGINE_IMGUI_DIR} ${TINYENGINE_IMGUI_DIR}/backends)
     target_link_libraries(tinyengine_imgui PUBLIC tinyengine)
     add_executable(tinyengine_editor editor/editor_main.cpp editor/editor_app.cpp editor/editor_gui_renderer.cpp editor/editor_inspector.cpp editor/editor_workspace.cpp editor/editor_assets.cpp editor/editor_asset_references.cpp editor/asset_reference_graph.cpp editor/asset_trash.cpp editor/editor_asset_deletion.cpp editor/editor_material_assignment.cpp editor/editor_scene_view.cpp editor/material_asset_editor.cpp editor/material_graph_editor.cpp editor/animation_asset_editor.cpp)
+    tinyengine_add_ide_headers(tinyengine_editor "${CMAKE_CURRENT_SOURCE_DIR}/editor")
+    if(CMAKE_GENERATOR MATCHES "^Visual Studio")
+        set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT tinyengine_editor)
+        set_target_properties(tinyengine_editor PROPERTIES
+            VS_DEBUGGER_COMMAND_ARGUMENTS "\"${CMAKE_CURRENT_SOURCE_DIR}/Aster-Engine.tinyproject\""
+            VS_DEBUGGER_WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+    endif()
     if(WIN32)
         target_sources(tinyengine_editor PRIVATE editor/TinyEngine.manifest)
     endif()
@@ -405,6 +415,11 @@ if(TINYENGINE_BUILD_TESTS)
             -File "${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/repository_layout.ps1")
     endif()
     if(TINYENGINE_BUILD_EDITOR AND WIN32 AND MSVC)
+        if(CMAKE_GENERATOR MATCHES "^Visual Studio")
+            add_test(NAME tinyengine_vs_header_visibility COMMAND "${TINYENGINE_POWERSHELL}" -NoProfile -ExecutionPolicy Bypass
+                -File "${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/vs_header_visibility.ps1"
+                -RepositoryRoot "${CMAKE_CURRENT_SOURCE_DIR}" -BuildDirectory "${CMAKE_CURRENT_BINARY_DIR}")
+        endif()
         add_executable(tinyengine_project_tool_discovery_tests tests/project_tool_discovery_test.cpp src/project/solution_generator.cpp)
         target_include_directories(tinyengine_project_tool_discovery_tests PRIVATE include)
         target_compile_definitions(tinyengine_project_tool_discovery_tests PRIVATE TINYENGINE_CMAKE_EXECUTABLE="Z:/missing-builder/cmake.exe")
