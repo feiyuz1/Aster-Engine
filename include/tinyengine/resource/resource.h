@@ -57,6 +57,11 @@ class Resource
     /// @brief 判断是否满足 `Ready` 条件。
     /// @return 条件成立时返回 `true`，否则返回 `false`。
     bool isReady() const;
+    /// @brief 每次成功加载时分配的进程内版本号，用于识别原地重载。仅对已就绪资源有效。
+    std::uint64_t getContentVersion() const
+    {
+        return m_contentVersion.load(std::memory_order_relaxed);
+    }
     /// @brief 等待操作完成，并在失败时传播错误。
     /// @return 操作成功时返回 `true`，否则返回 `false`。
     bool wait() const;
@@ -73,6 +78,7 @@ class Resource
 
   private:
     std::atomic<ResourceState> m_state{ResourceState::Unloaded};
+    std::atomic<std::uint64_t> m_contentVersion{0};
     mutable std::mutex m_stateMutex;
     mutable std::condition_variable m_stateCv;
     std::string m_error;

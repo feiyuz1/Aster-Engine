@@ -5,6 +5,7 @@
 
 #include "tinyengine/render/sdl_gl_render_device.h"
 #include "gl_material_program_cache.h"
+#include "gpu_cache_budget.h"
 #include "render_shaders.h"
 #include "sdl_window.h"
 
@@ -175,6 +176,7 @@ struct SdlGlRenderDevice::Impl
            sceneDepth = 0, sceneVelocity = 0, sceneAmbient = 0, historyHdrColor = 0, gtaoTexture = 0,
            gtaoRawTexture = 0, retroTexture = 0, retroFramebuffer = 0;
     std::vector<GLuint> hzbTextures;
+    bool hzbReady = false;
     std::array<GLuint, 5> bloomTextures{};
     std::array<GLuint, 2> taaTextures{};
     std::array<GLuint, 2> taaDepthTextures{};
@@ -318,16 +320,26 @@ struct SdlGlRenderDevice::Impl
                indirectBuffer = 0, cullInputBuffer = 0;
         GLsizei indexCount = 0;
         std::size_t byteSize = 0;
+        std::weak_ptr<MeshResource> owner;
+        std::uint64_t lastUse = 0;
+    };
+    struct GpuTexture
+    {
+        GLuint id = 0;
+        std::size_t byteSize = 0;
+        std::weak_ptr<TextureResource> owner;
+        std::uint64_t lastUse = 0;
     };
     struct UiVertex
     {
         Vec2 position;
         Vec2 uv;
     };
-    std::unordered_map<std::string, GpuMesh> meshes;
-    std::unordered_map<std::string, GLuint> textures;
-    std::unordered_map<std::string, std::size_t> textureBytes;
-    std::unordered_map<std::string, std::weak_ptr<TextureResource>> materialTextureOwners;
+    GpuCache<GpuMesh> meshes;
+    GpuCache<GpuTexture> textures;
+    std::uint64_t cacheAccess = 0, submittedDraws = 0;
+    bool trimPending = false;
+    bool frameAwaitingPresent = false;
     std::unordered_map<std::string, std::shared_ptr<TextureResource>> uiTextureResources;
     std::size_t gpuMemoryBudget = 512ull * 1024ull * 1024ull;
 
@@ -336,34 +348,33 @@ struct SdlGlRenderDevice::Impl
         std::size_t total = 0;
         for (const auto& pair : meshes)
             total += pair.second.byteSize;
-        for (const auto& pair : textureBytes)
-            total += pair.second;
+        for (const auto& pair : textures)
+            total += pair.second.byteSize;
         return total;
     }
 
-    void destroyCachedResources()
+    void trimCaches(bool flush)
     {
-        for (const auto& pair : meshes)
+        const auto releaseMesh = [&](const GpuMesh& mesh)
         {
-            DeleteBuffers(1, &pair.second.vertexBuffer);
-            DeleteBuffers(1, &pair.second.indexBuffer);
-            if (pair.second.instanceBuffer)
-                DeleteBuffers(1, &pair.second.instanceBuffer);
-            if (pair.second.previousInstanceBuffer)
-                DeleteBuffers(1, &pair.second.previousInstanceBuffer);
-            if (pair.second.indirectBuffer)
-                DeleteBuffers(1, &pair.second.indirectBuffer);
-            if (pair.second.cullInputBuffer)
-                DeleteBuffers(1, &pair.second.cullInputBuffer);
-            DeleteVertexArrays(1, &pair.second.vao);
-        }
-        meshes.clear();
-        for (const auto& pair : textures)
-            glDeleteTextures(1, &pair.second);
-        textures.clear();
-        materialTextureOwners.clear();
-        textureBytes.clear();
-        uiTextureResources.clear();
+            const GLuint buffers[]{mesh.vertexBuffer, mesh.indexBuffer, mesh.instanceBuffer,
+                                   mesh.previousInstanceBuffer, mesh.indirectBuffer, mesh.cullInputBuffer};
+            DeleteBuffers(6, buffers);
+            DeleteVertexArrays(1, &mesh.vao);
+        };
+        trimGpuCaches(meshes, textures, gpuMemoryBudget, flush, releaseMesh,
+                      [](const GpuTexture& texture) { glDeleteTextures(1, &texture.id); });
+        if (flush)
+            uiTextureResources.clear();
+        trimPending = false;
+        frameAwaitingPresent = false;
+    }
+
+    void retireOffscreenFrame()
+    {
+        // 上一帧没有交换窗口缓冲。下一帧第一次绘制前补做回收，避免在阴影与主场景之间清缓存。
+        if (frameAwaitingPresent)
+            trimCaches(trimPending);
     }
 
     bool loadFunctions()
@@ -427,6 +438,7 @@ struct SdlGlRenderDevice::Impl
             if (texture)
                 glDeleteTextures(1, &texture);
         hzbTextures.clear();
+        hzbReady = false;
         for (GLuint& texture : bloomTextures)
         {
             if (texture)
@@ -458,6 +470,18 @@ struct SdlGlRenderDevice::Impl
         historyValid = false;
         temporalTextureIndex = 0;
         sceneWidth = sceneHeight = 0;
+    }
+
+    static void createTexture(GLuint& texture, GLint internalFormat, int textureWidth, int textureHeight,
+                              GLenum format, GLenum type, GLint filter)
+    {
+        glGenTextures(1, &texture);
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexImage2D(GL_TEXTURE_2D, 0, internalFormat, textureWidth, textureHeight, 0, format, type, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     }
 
     bool createSceneTarget(const int width, const int height)
@@ -523,18 +547,6 @@ struct SdlGlRenderDevice::Impl
         FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, retroTexture, 0);
         complete = complete && CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
         GenFramebuffers(1, &postFramebuffer);
-        const auto createTexture = [](GLuint& texture, const GLint internalFormat, const int textureWidth,
-                                      const int textureHeight, const GLenum format, const GLenum type,
-                                      const GLint filter)
-        {
-            glGenTextures(1, &texture);
-            glBindTexture(GL_TEXTURE_2D, texture);
-            glTexImage2D(GL_TEXTURE_2D, 0, internalFormat, textureWidth, textureHeight, 0, format, type, nullptr);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        };
         int hzbWidth = std::max(1, (width + 1) / 2), hzbHeight = std::max(1, (height + 1) / 2);
         while (true)
         {
@@ -548,8 +560,6 @@ struct SdlGlRenderDevice::Impl
         }
         createTexture(gtaoTexture, 0x822D, std::max(1, width / 2), std::max(1, height / 2), GL_RED, GL_FLOAT,
                       GL_LINEAR);
-        createTexture(gtaoRawTexture, GL_RGBA16F, std::max(1, width / 2), std::max(1, height / 2), GL_RGBA, GL_FLOAT,
-                      GL_NEAREST);
         int bloomWidth = std::max(1, width / 2), bloomHeight = std::max(1, height / 2);
         for (GLuint& texture : bloomTextures)
         {
@@ -1152,10 +1162,15 @@ struct SdlGlRenderDevice::Impl
     {
         if (!resource || !resource->isReady())
             return nullptr;
-        const auto found = meshes.find(resource->GetPath());
-        if (found != meshes.end())
+        const GpuCacheKey key{resource->getContentVersion()};
+        if (auto found = meshes.find(key); found != meshes.end())
+        {
+            found->second.lastUse = ++cacheAccess;
             return &found->second;
+        }
         GpuMesh mesh;
+        mesh.owner = resource;
+        mesh.lastUse = ++cacheAccess;
         GenVertexArrays(1, &mesh.vao);
         BindVertexArray(mesh.vao);
         GenBuffers(1, &mesh.vertexBuffer);
@@ -1163,8 +1178,6 @@ struct SdlGlRenderDevice::Impl
         const auto& vertices = resource->GetVertices();
         const auto& indices = resource->GetIndices();
         const std::size_t requiredBytes = vertices.size() * sizeof(MeshVertex) + indices.size() * sizeof(std::uint32_t);
-        if (getResidentBytes() + requiredBytes > gpuMemoryBudget)
-            destroyCachedResources();
         BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vertices.size() * sizeof(MeshVertex)), vertices.data(),
                    GL_STATIC_DRAW);
         GenBuffers(1, &mesh.indexBuffer);
@@ -1224,7 +1237,7 @@ struct SdlGlRenderDevice::Impl
         BindVertexArray(0);
         mesh.indexCount = static_cast<GLsizei>(indices.size());
         mesh.byteSize = requiredBytes;
-        return &meshes.emplace(resource->GetPath(), mesh).first->second;
+        return &meshes.emplace(key, mesh).first->second;
     }
 
     GLuint getOrCreateTexture(const std::shared_ptr<TextureResource>& resource, const bool srgb,
@@ -1232,15 +1245,13 @@ struct SdlGlRenderDevice::Impl
     {
         if (!resource || !resource->isReady())
             return 0;
-        const std::string key = resource->GetPath() + (srgb ? "#srgb" : "#linear") + '#' + std::to_string(version);
-        if (version)
-            materialTextureOwners[key] = resource;
-        const auto found = textures.find(key);
-        if (found != textures.end())
-            return found->second;
+        const GpuCacheKey key{resource->getContentVersion(), version, srgb};
+        if (auto found = textures.find(key); found != textures.end())
+        {
+            found->second.lastUse = ++cacheAccess;
+            return found->second.id;
+        }
         const std::size_t requiredBytes = resource->getByteSize();
-        if (getResidentBytes() + requiredBytes > gpuMemoryBudget)
-            destroyCachedResources();
         GLuint texture = 0;
         glGenTextures(1, &texture);
         glBindTexture(GL_TEXTURE_2D, texture);
@@ -1297,28 +1308,8 @@ struct SdlGlRenderDevice::Impl
         if (resource->getCompression() == TextureResource::Compression::None || resource->GetMipLevels().size() <= 1)
             GenerateMipmap(GL_TEXTURE_2D);
         glBindTexture(GL_TEXTURE_2D, 0);
-        textures[key] = texture;
-        textureBytes[key] = requiredBytes;
-        if (version)
-            materialTextureOwners[key] = resource;
+        textures.emplace(key, GpuTexture{texture, requiredBytes, resource, ++cacheAccess});
         return texture;
-    }
-    void retireMaterialTextures()
-    {
-        for (auto it = materialTextureOwners.begin(); it != materialTextureOwners.end();)
-            if (it->second.expired())
-            {
-                const auto texture = textures.find(it->first);
-                if (texture != textures.end())
-                {
-                    glDeleteTextures(1, &texture->second);
-                    textures.erase(texture);
-                }
-                textureBytes.erase(it->first);
-                it = materialTextureOwners.erase(it);
-            }
-            else
-                ++it;
     }
 
     GLuint getOrCreateUiTexture(const std::string& path)
@@ -1356,6 +1347,7 @@ struct SdlGlRenderDevice::Impl
         BufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(indices.size() * sizeof(std::uint32_t)),
                    indices.data(), GL_DYNAMIC_DRAW);
         glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(indices.size()), GL_UNSIGNED_INT, nullptr);
+        ++submittedDraws;
         BindVertexArray(0);
     }
 };
@@ -1453,26 +1445,7 @@ void SdlGlRenderDevice::shutdown()
             m_impl->DeleteQueries(2, m_impl->timerQueries);
             m_impl->timerQueries[0] = m_impl->timerQueries[1] = 0;
         }
-        for (const auto& pair : m_impl->meshes)
-        {
-            m_impl->DeleteBuffers(1, &pair.second.vertexBuffer);
-            m_impl->DeleteBuffers(1, &pair.second.indexBuffer);
-            if (pair.second.instanceBuffer)
-                m_impl->DeleteBuffers(1, &pair.second.instanceBuffer);
-            if (pair.second.previousInstanceBuffer)
-                m_impl->DeleteBuffers(1, &pair.second.previousInstanceBuffer);
-            if (pair.second.indirectBuffer)
-                m_impl->DeleteBuffers(1, &pair.second.indirectBuffer);
-            if (pair.second.cullInputBuffer)
-                m_impl->DeleteBuffers(1, &pair.second.cullInputBuffer);
-            m_impl->DeleteVertexArrays(1, &pair.second.vao);
-        }
-        m_impl->meshes.clear();
-        m_impl->uiTextureResources.clear();
-        for (const auto& pair : m_impl->textures)
-            glDeleteTextures(1, &pair.second);
-        m_impl->textures.clear();
-        m_impl->textureBytes.clear();
+        m_impl->trimCaches(true);
         if (!m_impl->fontTextures.empty())
             glDeleteTextures(static_cast<GLsizei>(m_impl->fontTextures.size()), m_impl->fontTextures.data());
         m_impl->fontTextures.clear();
@@ -1661,6 +1634,7 @@ float SdlGlRenderDevice::getRetroColorLevels() const
 
 void SdlGlRenderDevice::beginShadowPass(const FrameView& view, const std::size_t cascadeIndex)
 {
+    m_impl->retireOffscreenFrame();
     m_impl->view = view;
     m_impl->activeShadowCascade = std::min(cascadeIndex, FrameView::kMaxShadowCascades - 1);
     // 三个阴影级联属于同一帧，GL_TIME_ELAPSED 查询不能嵌套开启。
@@ -1707,6 +1681,7 @@ void SdlGlRenderDevice::drawShadow(const RenderItem& item)
             return;
         m_impl->BindVertexArray(compiledMesh->vao);
         glDrawElements(GL_TRIANGLES, compiledMesh->indexCount, GL_UNSIGNED_INT, nullptr);
+        ++m_impl->submittedDraws;
         m_impl->BindVertexArray(0);
         return;
     }
@@ -1727,6 +1702,7 @@ void SdlGlRenderDevice::drawShadow(const RenderItem& item)
     m_impl->Uniform1f(m_impl->shadowOpacityLocation, opacity);
     m_impl->BindVertexArray(mesh->vao);
     glDrawElements(GL_TRIANGLES, mesh->indexCount, GL_UNSIGNED_INT, nullptr);
+    ++m_impl->submittedDraws;
     m_impl->BindVertexArray(0);
 }
 
@@ -1750,6 +1726,7 @@ void SdlGlRenderDevice::drawShadowInstanced(const std::vector<RenderItem>& items
                            GL_DYNAMIC_DRAW);
         m_impl->DrawElementsInstanced(GL_TRIANGLES, mesh->indexCount, GL_UNSIGNED_INT, nullptr,
                                       static_cast<GLsizei>(models.size()));
+        ++m_impl->submittedDraws;
         m_impl->BindVertexArray(0);
         return;
     }
@@ -1778,6 +1755,7 @@ void SdlGlRenderDevice::drawShadowInstanced(const std::vector<RenderItem>& items
                       items.front().material ? items.front().material->getBaseColor().w : 1.0f);
     m_impl->DrawElementsInstanced(GL_TRIANGLES, mesh->indexCount, GL_UNSIGNED_INT, nullptr,
                                   static_cast<GLsizei>(models.size()));
+    ++m_impl->submittedDraws;
     m_impl->BindVertexArray(0);
 }
 
@@ -1839,6 +1817,7 @@ void SdlGlRenderDevice::executeDeferredLighting()
     m_impl->UniformMatrix4fv(uniform("uInverseViewProjection"), 1, GL_FALSE, inverse.Data());
     m_impl->BindVertexArray(m_impl->fullScreenVao);
     glDrawArrays(GL_TRIANGLES, 0, 3);
+    ++m_impl->submittedDraws;
     m_impl->BindVertexArray(0);
     // Unbind sampled attachments before returning to geometry output.
     for (int i = 0; i < 5; ++i)
@@ -1856,10 +1835,10 @@ void SdlGlRenderDevice::executeDeferredLighting()
 
 void SdlGlRenderDevice::beginFrame(const FrameView& view)
 {
+    m_impl->retireOffscreenFrame();
     m_impl->deferred.active = false;
     if (m_impl->materialPrograms)
         m_impl->materialPrograms->retireUnused();
-    m_impl->retireMaterialTextures();
     if (view.resetTemporalHistory || m_impl->view.renderMode != view.renderMode)
         m_impl->historyValid = false;
     m_impl->view = view;
@@ -1967,6 +1946,7 @@ void SdlGlRenderDevice::drawSkybox()
     m_impl->Uniform1i(m_impl->skyEnvironmentLocation, 0);
     m_impl->BindVertexArray(m_impl->fullScreenVao);
     glDrawArrays(GL_TRIANGLES, 0, 3);
+    ++m_impl->submittedDraws;
     m_impl->BindVertexArray(0);
     m_impl->ActiveTexture(GL_TEXTURE0);
     m_impl->UseProgram(m_impl->program);
@@ -1989,6 +1969,7 @@ void SdlGlRenderDevice::draw(const RenderItem& item)
             return;
         m_impl->BindVertexArray(compiledMesh->vao);
         glDrawElements(GL_TRIANGLES, compiledMesh->indexCount, GL_UNSIGNED_INT, nullptr);
+        ++m_impl->submittedDraws;
         m_impl->BindVertexArray(0);
         return;
     }
@@ -2079,10 +2060,14 @@ void SdlGlRenderDevice::draw(const RenderItem& item)
         m_impl->BindBuffer(0x8F3F, mesh->indirectBuffer);
         m_impl->BufferData(0x8F3F, sizeof(command), command, GL_STREAM_DRAW);
         m_impl->DrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_INT, nullptr);
+        ++m_impl->submittedDraws;
         m_impl->BindBuffer(0x8F3F, 0);
     }
     else
+    {
         glDrawElements(GL_TRIANGLES, mesh->indexCount, GL_UNSIGNED_INT, nullptr);
+        ++m_impl->submittedDraws;
+    }
     m_impl->BindVertexArray(0);
 }
 
@@ -2152,7 +2137,8 @@ void SdlGlRenderDevice::drawInstanced(const std::vector<RenderItem>& items)
                                  m_impl->view.previousViewProjection.Data());
         m_impl->Uniform1ui(m_impl->gpuCullInputCountLocation, static_cast<GLuint>(inputs.size()));
         m_impl->Uniform1i(m_impl->gpuCullHzbValidLocation,
-                          m_impl->historyValid && m_impl->view.occlusionHistoryValid ? 1 : 0);
+                          m_impl->hzbReady && m_impl->view.occlusionHistoryValid &&
+                                  !m_impl->view.resetTemporalHistory ? 1 : 0);
         const int hzbCount =
             static_cast<int>(std::min<std::size_t>(m_impl->hzbTextures.size(), m_impl->gpuCullHzbLocations.size()));
         m_impl->Uniform1i(m_impl->gpuCullHzbCountLocation, hzbCount);
@@ -2196,11 +2182,15 @@ void SdlGlRenderDevice::drawInstanced(const std::vector<RenderItem>& items)
         {
             m_impl->BindBuffer(0x8F3F, mesh->indirectBuffer);
             m_impl->DrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_INT, nullptr);
+            ++m_impl->submittedDraws;
             m_impl->BindBuffer(0x8F3F, 0);
         }
         else
+        {
             m_impl->DrawElementsInstanced(GL_TRIANGLES, mesh->indexCount, GL_UNSIGNED_INT, nullptr,
                                           static_cast<GLsizei>(models.size()));
+            ++m_impl->submittedDraws;
+        }
         m_impl->BindVertexArray(0);
         return;
     }
@@ -2280,11 +2270,15 @@ void SdlGlRenderDevice::drawInstanced(const std::vector<RenderItem>& items)
         else
             m_impl->BindBuffer(0x8F3F, mesh->indirectBuffer);
         m_impl->DrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_INT, nullptr);
+        ++m_impl->submittedDraws;
         m_impl->BindBuffer(0x8F3F, 0);
     }
     else
+    {
         m_impl->DrawElementsInstanced(GL_TRIANGLES, mesh->indexCount, GL_UNSIGNED_INT, nullptr,
                                       static_cast<GLsizei>(models.size()));
+        ++m_impl->submittedDraws;
+    }
     m_impl->BindVertexArray(0);
     m_impl->ActiveTexture(GL_TEXTURE0);
 }
@@ -2333,6 +2327,7 @@ void SdlGlRenderDevice::drawParticles(const std::vector<Particle>& particles)
         m_impl->BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(batch.second.size() * sizeof(GpuParticleInstance)),
                            batch.second.data(), GL_STREAM_DRAW);
         m_impl->DrawArraysInstanced(GL_TRIANGLES, 0, 6, static_cast<GLsizei>(batch.second.size()));
+        ++m_impl->submittedDraws;
     }
     m_impl->BindVertexArray(0);
     glDepthMask(GL_TRUE);
@@ -2382,6 +2377,7 @@ void SdlGlRenderDevice::drawGpuParticles(const std::vector<GpuParticleEmitter>& 
         m_impl->Uniform1i(m_impl->gpuParticleHasTextureLocation, texture ? 1 : 0);
         m_impl->DrawArraysInstanced(GL_TRIANGLES, 0, 6,
                                     static_cast<GLsizei>(std::min<std::size_t>(settings.maximumParticles, 1'000'000)));
+        ++m_impl->submittedDraws;
     }
     m_impl->BindVertexArray(0);
     glDepthMask(GL_TRUE);
@@ -2390,6 +2386,16 @@ void SdlGlRenderDevice::drawGpuParticles(const std::vector<GpuParticleEmitter>& 
 
 // 后处理显式 ping-pong 颜色目标，禁止同一通道同时采样和写入同一纹理造成未定义反馈。
 void SdlGlRenderDevice::executePostProcess(const PostProcessPass pass)
+{
+    runPostProcess(pass, false);
+}
+
+void SdlGlRenderDevice::executeGtao(bool reuseBloomBase)
+{
+    runPostProcess(PostProcessPass::Gtao, reuseBloomBase);
+}
+
+void SdlGlRenderDevice::runPostProcess(PostProcessPass pass, bool reuseBloomBase)
 {
     if (!m_impl || !m_impl->sceneTargetEnabled || !m_impl->postFramebuffer)
         return;
@@ -2425,10 +2431,12 @@ void SdlGlRenderDevice::executePostProcess(const PostProcessPass pass)
             m_impl->Uniform2f(m_impl->hzbSourceTexelLocation, 1.0f / std::max(1, sourceWidth),
                               1.0f / std::max(1, sourceHeight));
             glDrawArrays(GL_TRIANGLES, 0, 3);
+            ++m_impl->submittedDraws;
             source = m_impl->hzbTextures[level];
             sourceWidth = width;
             sourceHeight = height;
         }
+        m_impl->hzbReady = !m_impl->hzbTextures.empty();
     }
     else if (pass == PostProcessPass::Gtao)
     {
@@ -2441,7 +2449,11 @@ void SdlGlRenderDevice::executePostProcess(const PostProcessPass pass)
         }
         else
         {
-            attach(m_impl->gtaoRawTexture, width, height);
+            // The filter uses texelFetch, so Bloom's linear sampler does not change its inputs.
+            if (!reuseBloomBase && !m_impl->gtaoRawTexture)
+                Impl::createTexture(m_impl->gtaoRawTexture, GL_RGBA16F, width, height, GL_RGBA, GL_FLOAT, GL_NEAREST);
+            const GLuint scratch = reuseBloomBase ? m_impl->bloomTextures.front() : m_impl->gtaoRawTexture;
+            attach(scratch, width, height);
             m_impl->UseProgram(m_impl->gtaoProgram);
             bindTexture(0, m_impl->sceneDepth, m_impl->gtaoDepthLocation);
             m_impl->Uniform2f(m_impl->gtaoInverseResolutionLocation, 1.0f / std::max(1, m_impl->sceneWidth),
@@ -2449,13 +2461,15 @@ void SdlGlRenderDevice::executePostProcess(const PostProcessPass pass)
             const Mat4 inverseProjection = inversePerspective(m_impl->view.projection);
             m_impl->UniformMatrix4fv(m_impl->gtaoInverseProjectionLocation, 1, GL_FALSE, inverseProjection.Data());
             glDrawArrays(GL_TRIANGLES, 0, 3);
+            ++m_impl->submittedDraws;
             attach(m_impl->gtaoTexture, width, height);
             m_impl->UseProgram(m_impl->gtaoFilterProgram);
-            bindTexture(0, m_impl->gtaoRawTexture, m_impl->gtaoFilterSourceLocation);
+            bindTexture(0, scratch, m_impl->gtaoFilterSourceLocation);
             bindTexture(1, m_impl->sceneDepth, m_impl->gtaoFilterDepthLocation);
             m_impl->UniformMatrix4fv(m_impl->gtaoFilterInverseProjectionLocation, 1, GL_FALSE,
                                      inverseProjection.Data());
             glDrawArrays(GL_TRIANGLES, 0, 3);
+            ++m_impl->submittedDraws;
         }
     }
     else if (pass == PostProcessPass::Bloom)
@@ -2479,6 +2493,7 @@ void SdlGlRenderDevice::executePostProcess(const PostProcessPass pass)
                                   1.0f / std::max(1, sourceHeight));
                 m_impl->Uniform1i(m_impl->bloomExtractLocation, level == 0 ? 1 : 0);
                 glDrawArrays(GL_TRIANGLES, 0, 3);
+                ++m_impl->submittedDraws;
             }
             source = m_impl->bloomTextures[level];
             sourceWidth = width;
@@ -2514,6 +2529,7 @@ void SdlGlRenderDevice::executePostProcess(const PostProcessPass pass)
         m_impl->Uniform1i(m_impl->taaEnabledLocation,
                           m_impl->taaEnabled && m_impl->view.renderMode == ViewportRenderMode::Lit ? 1 : 0);
         glDrawArrays(GL_TRIANGLES, 0, 3);
+        ++m_impl->submittedDraws;
         m_impl->FramebufferTexture2D(GL_FRAMEBUFFER, 0x8CE1, GL_TEXTURE_2D, 0, 0);
         const GLenum colorAttachment = GL_COLOR_ATTACHMENT0;
         m_impl->DrawBuffers(1, &colorAttachment);
@@ -2533,6 +2549,7 @@ void SdlGlRenderDevice::executePostProcess(const PostProcessPass pass)
                           1.0f / std::max(1, m_impl->sceneHeight));
         m_impl->Uniform1i(m_impl->fxaaEnabledLocation, m_impl->fxaaEnabled ? 1 : 0);
         glDrawArrays(GL_TRIANGLES, 0, 3);
+        ++m_impl->submittedDraws;
     }
     else if (pass == PostProcessPass::Pixelate)
     {
@@ -2547,6 +2564,7 @@ void SdlGlRenderDevice::executePostProcess(const PostProcessPass pass)
         m_impl->Uniform1f(m_impl->retroBlockLocation, m_impl->retroBlockSize);
         m_impl->Uniform1f(m_impl->retroLevelsLocation, m_impl->retroColorLevels);
         glDrawArrays(GL_TRIANGLES, 0, 3);
+        ++m_impl->submittedDraws;
     }
     m_impl->BindVertexArray(0);
     m_impl->ActiveTexture(GL_TEXTURE0);
@@ -2556,6 +2574,7 @@ void SdlGlRenderDevice::executePostProcess(const PostProcessPass pass)
 
 void SdlGlRenderDevice::endFrame()
 {
+    m_impl->frameAwaitingPresent = true;
     if (m_impl->timerActive)
     {
         m_impl->EndQuery(GL_TIME_ELAPSED);
@@ -2585,6 +2604,7 @@ void SdlGlRenderDevice::endFrame()
         m_impl->Uniform1i(m_impl->presentSceneColorLocation, 0);
         m_impl->BindVertexArray(m_impl->fullScreenVao);
         glDrawArrays(GL_TRIANGLES, 0, 3);
+        ++m_impl->submittedDraws;
         m_impl->BindVertexArray(0);
         glEnable(GL_CULL_FACE);
         glEnable(GL_DEPTH_TEST);
@@ -2740,13 +2760,61 @@ void SdlGlRenderDevice::drawUi(const std::vector<UIDrawCommand>& commands)
 }
 void SdlGlRenderDevice::present()
 {
-    if (m_impl && m_impl->window)
+    if (m_impl && m_impl->window && m_impl->context)
+    {
         SDL_GL_SwapWindow(m_impl->window);
+        // All scene and editor draw lists have consumed their texture IDs at this point.
+        m_impl->trimCaches(m_impl->trimPending);
+    }
+}
+
+std::uint64_t SdlGlRenderDevice::getSubmittedDrawCount() const
+{
+    return m_impl ? m_impl->submittedDraws : 0;
 }
 
 std::size_t SdlGlRenderDevice::getResidentGpuBytes() const
 {
     return m_impl ? m_impl->getResidentBytes() + m_impl->glyphAtlas.getStats().byteSize : 0;
+}
+
+GpuMemoryStats SdlGlRenderDevice::getGpuMemoryStats() const
+{
+    if (!m_impl)
+        return {};
+    const auto& gl = *m_impl;
+    GpuMemoryStats stats{gl.getResidentBytes(), gl.glyphAtlas.getStats().byteSize};
+    auto& bytes = stats.renderTargetBytes;
+    // D24 按常见的四字节对齐存储估算。仅在独立分配时计入 GTAO 临时纹理。
+    for (const auto id : gl.shadowDepths)
+        if (id)
+            bytes += std::size_t(gl.shadowResolution) * gl.shadowResolution * 4;
+    if (!gl.sceneFramebuffer)
+        return stats;
+    const auto pixels = std::size_t(gl.sceneWidth) * gl.sceneHeight;
+    bytes += pixels * (8 + 8 + 4 + 4 + 4 + 4); // HDR、环境光、深度、速度、两个 LDR 输出
+    bytes += pixels * (8 * gl.taaTextures.size() + 4 * gl.taaDepthTextures.size());
+    if (gl.deferred.geometry)
+        bytes += pixels * (3 * 8 + 4);
+    auto w = std::max(1, gl.sceneWidth / 2), h = std::max(1, gl.sceneHeight / 2);
+    bytes += std::size_t(w) * h * (2 + (gl.gtaoRawTexture ? 8 : 0));
+    for (const auto id : gl.bloomTextures)
+    {
+        if (id)
+            bytes += std::size_t(w) * h * 8;
+        w = std::max(1, w / 2);
+        h = std::max(1, h / 2);
+    }
+    w = gl.sceneWidth;
+    h = gl.sceneHeight;
+    for (const auto id : gl.hzbTextures)
+    {
+        w = (w + 1) / 2;
+        h = (h + 1) / 2;
+        if (id)
+            bytes += std::size_t(w) * h * 4;
+    }
+    return stats;
 }
 
 GlyphAtlasStats SdlGlRenderDevice::getGlyphAtlasStats() const
@@ -2766,11 +2834,11 @@ void SdlGlRenderDevice::setGpuMemoryBudget(const std::size_t bytes)
         m_impl->gpuMemoryBudget = std::max<std::size_t>(bytes, 1024 * 1024);
 }
 
-// 只淘汰当前帧未使用且无外部引用的缓存对象，避免预算收缩导致正在绘制的资源失效。
+// 窗口帧在交换缓冲后回收，离屏帧在下一帧首次提交前回收。
 void SdlGlRenderDevice::trimGpuResources()
 {
     if (m_impl && m_impl->context)
-        m_impl->destroyCachedResources();
+        m_impl->trimPending = true;
 }
 void* SdlGlRenderDevice::getNativeWindow() const
 {

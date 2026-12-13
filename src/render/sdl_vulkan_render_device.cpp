@@ -1,4 +1,5 @@
 #include "tinyengine/render/sdl_vulkan_render_device.h"
+#include "gpu_cache_budget.h"
 #include "render_shaders.h"
 #include "sdl_window.h"
 #include "tinyengine/platform/platform.h"
@@ -142,11 +143,15 @@ struct MeshGpu
     Buffer vertices, indices, lines;
     std::uint32_t count = 0, lineCount = 0;
     std::weak_ptr<MeshResource> owner;
+    std::size_t byteSize = 0;
+    std::uint64_t lastUse = 0;
 };
 struct TextureGpu
 {
     Image image;
     std::weak_ptr<TextureResource> owner;
+    std::size_t byteSize = 0;
+    std::uint64_t lastUse = 0;
 };
 const char* kWindowFragment = R"GLSL(#version 430 core
 in vec2 vUv;layout(location=0) out vec4 outColor;
@@ -169,6 +174,8 @@ struct SdlVulkanRenderDevice::Impl
     std::size_t budget = 512u * 1024 * 1024, cascade = 0;
     std::uint64_t generation = 0;
     std::uint64_t frameSerial = 0;
+    std::uint64_t cacheAccess = 0, submittedDraws = 0;
+    bool hzbReady = false;
     int temporal = 0;
     Vec2 historyJitter{};
     FrameView frame;
@@ -186,8 +193,8 @@ struct SdlVulkanRenderDevice::Impl
     float timestampPeriod = 0;
     bool timestampPending = false;
     std::unordered_map<std::string, std::unique_ptr<NativeProgram>> programs;
-    std::unordered_map<std::string, MeshGpu> meshes;
-    std::unordered_map<std::string, TextureGpu> textures;
+    GpuCache<MeshGpu> meshes;
+    GpuCache<TextureGpu> textures;
     std::unordered_map<std::string, std::shared_ptr<TextureResource>> uiResources;
     GlyphAtlas glyphAtlas;
     struct FontPage
@@ -244,6 +251,7 @@ struct SdlVulkanRenderDevice::Impl
         for (auto& image : hzb)
             context.destroy(image);
         hzb.clear();
+        hzbReady = false;
         targets.clear();
         depthTarget = nullptr;
     }
@@ -260,7 +268,6 @@ struct SdlVulkanRenderDevice::Impl
         color = makeImage(width, height, VK_FORMAT_R8G8B8A8_UNORM);
         retroColor = makeImage(width, height, VK_FORMAT_R8G8B8A8_UNORM);
         gtaoImage = makeImage(std::max(1, width / 2), std::max(1, height / 2), VK_FORMAT_R16G16B16A16_SFLOAT);
-        gtaoRaw = makeImage(std::max(1, width / 2), std::max(1, height / 2), VK_FORMAT_R16G16B16A16_SFLOAT);
         for (std::size_t i = 0; i < gbuffer.size(); ++i)
             gbuffer[i] = makeImage(width, height, i == 3 ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R16G16B16A16_SFLOAT);
         for (auto& image : shadows)
@@ -581,7 +588,7 @@ struct SdlVulkanRenderDevice::Impl
         indirect = upload(&command, sizeof(command), 16);
         auto u = frameUniforms();
         value(u, "uInputCount", static_cast<std::uint32_t>(items.size()));
-        value(u, "uHzbValid", int(frame.occlusionHistoryValid && !frame.resetTemporalHistory));
+        value(u, "uHzbValid", int(hzbReady && frame.occlusionHistoryValid && !frame.resetTemporalHistory));
         value(u, "uHzbCount", int(std::min<std::size_t>(12, hzb.size())));
         Resources resources;
         for (int i = 0; i < 12; ++i)
@@ -865,11 +872,12 @@ struct SdlVulkanRenderDevice::Impl
     {
         if (!resource || !resource->isReady())
             return &white;
-        const std::string key = resource->GetPath() + ':' +
-                                std::to_string(reinterpret_cast<std::uintptr_t>(resource.get())) + ':' +
-                                std::to_string(srgb) + ':' + std::to_string(version);
+        const GpuCacheKey key{resource->getContentVersion(), version, srgb};
         if (auto found = textures.find(key); found != textures.end())
+        {
+            found->second.lastUse = ++cacheAccess;
             return &found->second.image;
+        }
         auto format = resource->isHdr() ? VK_FORMAT_R32G32B32A32_SFLOAT
                       : srgb            ? VK_FORMAT_R8G8B8A8_SRGB
                                         : VK_FORMAT_R8G8B8A8_UNORM;
@@ -943,7 +951,7 @@ struct SdlVulkanRenderDevice::Impl
         }
         sample(image);
         repeatViews.insert(image.view);
-        auto found = textures.emplace(key, TextureGpu{image, resource}).first;
+        auto found = textures.emplace(key, TextureGpu{image, resource, resource->getByteSize(), ++cacheAccess}).first;
         return &found->second.image;
     }
     Image* uiTexture(const std::string& path)
@@ -1008,14 +1016,19 @@ struct SdlVulkanRenderDevice::Impl
         vkCmdBindPipeline(context.command(), VK_PIPELINE_BIND_POINT_GRAPHICS, state);
         vkCmdBindDescriptorSets(context.command(), VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout, 0, 1, &set, 0, nullptr);
         vkCmdDraw(context.command(), 3, 1, 0, 0);
+        ++submittedDraws;
         vkCmdEndRendering(context.command());
     }
     MeshGpu& mesh(const std::shared_ptr<MeshResource>& resource)
     {
-        const auto key = resource->GetPath() + ':' + std::to_string(reinterpret_cast<std::uintptr_t>(resource.get()));
+        const GpuCacheKey key{resource->getContentVersion()};
         if (auto found = meshes.find(key); found != meshes.end())
+        {
+            found->second.lastUse = ++cacheAccess;
             return found->second;
+        }
         MeshGpu result;
+        result.lastUse = ++cacheAccess;
         const auto& v = resource->GetVertices();
         const auto& i = resource->GetIndices();
         result.vertices =
@@ -1048,44 +1061,35 @@ struct SdlVulkanRenderDevice::Impl
         std::memcpy(result.lines.mapped, line.data(), line.size() * 4);
         result.lineCount = static_cast<std::uint32_t>(line.size());
         result.owner = resource;
+        result.byteSize = result.vertices.size + result.indices.size + result.lines.size;
         return meshes.emplace(key, result).first->second;
     }
     std::size_t residentBytes() const
     {
         std::size_t bytes = 0;
         for (const auto& [key, m] : meshes)
-            bytes += m.vertices.size + m.indices.size + m.lines.size;
+            bytes += m.byteSize;
         for (const auto& [key, t] : textures)
-            if (auto resource = t.owner.lock())
-                bytes += resource->getByteSize();
-            else
-                bytes += std::size_t(t.image.width) * t.image.height * 4;
+            bytes += t.byteSize;
         return bytes;
     }
     void trimCaches()
     {
-        // beginFrame has waited for the previous submission; no current draw refers to these caches yet.
-        const bool overBudget = residentBytes() > budget;
-        for (auto it = meshes.begin(); it != meshes.end();)
-            if (trimPending || it->second.owner.expired() || overBudget)
-            {
-                context.destroy(it->second.vertices);
-                context.destroy(it->second.indices);
-                context.destroy(it->second.lines);
-                it = meshes.erase(it);
-            }
-            else
-                ++it;
-        for (auto it = textures.begin(); it != textures.end();)
-            if (trimPending || it->second.owner.expired() || overBudget)
-            {
-                repeatViews.erase(it->second.image.view);
-                context.destroy(it->second.image);
-                it = textures.erase(it);
-            }
-            else
-                ++it;
-        if (trimPending || overBudget)
+        // beginFrame has waited for the previous submission; descriptors no longer reference these images.
+        const auto releaseMesh = [&](MeshGpu& mesh)
+        {
+            context.destroy(mesh.vertices);
+            context.destroy(mesh.indices);
+            context.destroy(mesh.lines);
+        };
+        const auto releaseTexture = [&](TextureGpu& texture)
+        {
+            repeatViews.erase(texture.image.view);
+            context.destroy(texture.image);
+        };
+        const auto textureCount = textures.size();
+        trimGpuCaches(meshes, textures, budget, trimPending, releaseMesh, releaseTexture);
+        if (textureCount != textures.size() || trimPending)
             ++generation;
         trimPending = false;
     }
@@ -1194,6 +1198,7 @@ struct SdlVulkanRenderDevice::Impl
         else
             vkCmdDrawIndexed(context.command(), wire ? geometryBuffer.lineCount : geometryBuffer.count,
                              static_cast<std::uint32_t>(items.size()), 0, 0, 0);
+        ++submittedDraws;
         vkCmdEndRendering(context.command());
     }
     void destroyPrograms()
@@ -1472,6 +1477,28 @@ void SdlVulkanRenderDevice::executeDeferredLighting()
     p.fullscreen(shader.c_str(), std::move(u), std::move(r), {&p.hdr, nullptr, &p.ambient});
     p.select({&p.hdr, &p.velocity, &p.ambient}, &p.depth);
 }
+void SdlVulkanRenderDevice::executeGtao(bool reuseBloomBase)
+{
+    auto& p = *m_impl;
+    if (!p.recording)
+        return;
+    if (!p.gtao || p.frame.renderMode != ViewportRenderMode::Lit)
+    {
+        p.clearImage(p.gtaoImage, 1);
+        return;
+    }
+    if (!reuseBloomBase && !p.gtaoRaw.handle)
+        p.gtaoRaw = p.makeImage(std::max(1, p.width / 2), std::max(1, p.height / 2), VK_FORMAT_R16G16B16A16_SFLOAT);
+    auto& scratch = reuseBloomBase ? p.bloomImages.front() : p.gtaoRaw;
+    UniformValues u;
+    value(u, "uInverseResolution", Vec2{1.f / p.width, 1.f / p.height});
+    value(u, "uInverseProjection", inverseProjection(p.frame.projection));
+    Resources r;
+    r["uDepth"].images = {&p.depth};
+    p.fullscreen(kGtaoFragmentShaderSource, u, r, {&scratch});
+    r["uSource"].images = {&scratch};
+    p.fullscreen(kGtaoFilterFragmentShaderSource, u, r, {&p.gtaoImage});
+}
 void SdlVulkanRenderDevice::executePostProcess(PostProcessPass pass)
 {
     auto& p = *m_impl;
@@ -1493,23 +1520,10 @@ void SdlVulkanRenderDevice::executePostProcess(PostProcessPass pass)
             blit(kHzbFragmentShaderSource, input, image, std::move(u));
             input = &image;
         }
+        p.hzbReady = !p.hzb.empty();
     }
     else if (pass == PostProcessPass::Gtao)
-    {
-        if (!p.gtao || p.frame.renderMode != ViewportRenderMode::Lit)
-            p.clearImage(p.gtaoImage, 1);
-        else
-        {
-            UniformValues u;
-            value(u, "uInverseResolution", Vec2{1.f / p.width, 1.f / p.height});
-            value(u, "uInverseProjection", inverseProjection(p.frame.projection));
-            Resources r;
-            r["uDepth"].images = {&p.depth};
-            p.fullscreen(kGtaoFragmentShaderSource, u, r, {&p.gtaoRaw});
-            r["uSource"].images = {&p.gtaoRaw};
-            p.fullscreen(kGtaoFilterFragmentShaderSource, u, r, {&p.gtaoImage});
-        }
-    }
+        executeGtao(false);
     else if (pass == PostProcessPass::Bloom)
     {
         Image* input = &p.hdr;
@@ -1623,6 +1637,7 @@ void SdlVulkanRenderDevice::drawParticles(const std::vector<Particle>& particles
                                 nullptr);
         vkCmdBindVertexBuffers(p.context.command(), 0, 1, &slice.buffer, &slice.offset);
         vkCmdDraw(p.context.command(), 6, static_cast<std::uint32_t>(batch.second.size()), 0, 0);
+        ++p.submittedDraws;
         vkCmdEndRendering(p.context.command());
     }
 }
@@ -1669,6 +1684,7 @@ void SdlVulkanRenderDevice::drawGpuParticles(const std::vector<GpuParticleEmitte
                                 nullptr);
         vkCmdDraw(p.context.command(), 6,
                   static_cast<std::uint32_t>(std::min<std::size_t>(s.maximumParticles, 1000000)), 0, 0);
+        ++p.submittedDraws;
         vkCmdEndRendering(p.context.command());
     }
 }
@@ -1757,6 +1773,7 @@ void SdlVulkanRenderDevice::drawUi(const std::vector<UIDrawCommand>& commands)
                                 nullptr);
         vkCmdBindVertexBuffers(p.context.command(), 0, 1, &slice.buffer, &slice.offset);
         vkCmdDraw(p.context.command(), 6, 1, 0, 0);
+        ++p.submittedDraws;
         vkCmdEndRendering(p.context.command());
     };
     for (std::size_t i = 0; i < commands.size(); ++i)
@@ -1832,6 +1849,7 @@ void SdlVulkanRenderDevice::endFrame()
         vkCmdBindDescriptorSets(p.context.command(), VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 0, 1, &set, 0,
                                 nullptr);
         vkCmdDraw(p.context.command(), 3, 1, 0, 0);
+        ++p.submittedDraws;
         p.context.endSwapchainRendering();
     }
     else
@@ -2112,9 +2130,39 @@ bool SdlVulkanRenderDevice::isGpuDrivenCullingSupported() const
 {
     return m_impl->initialized;
 }
+std::uint64_t SdlVulkanRenderDevice::getSubmittedDrawCount() const
+{
+    return m_impl->submittedDraws;
+}
 std::size_t SdlVulkanRenderDevice::getResidentGpuBytes() const
 {
     return m_impl->residentBytes() + m_impl->glyphAtlas.getStats().byteSize;
+}
+GpuMemoryStats SdlVulkanRenderDevice::getGpuMemoryStats() const
+{
+    const auto& p = *m_impl;
+    GpuMemoryStats stats{p.residentBytes(), p.glyphAtlas.getStats().byteSize};
+    const auto count = [&](const Image& image)
+    {
+        if (image.handle)
+            stats.renderTargetBytes += std::size_t(image.width) * image.height *
+                                       (image.format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4);
+    };
+    for (const auto* image : {&p.hdr, &p.ambient, &p.depth, &p.velocity, &p.color, &p.retroColor,
+                              &p.gtaoImage, &p.gtaoRaw})
+        count(*image);
+    const auto countAll = [&](const auto& images)
+    {
+        for (const auto& image : images)
+            count(image);
+    };
+    countAll(p.gbuffer);
+    countAll(p.shadows);
+    countAll(p.temporalColor);
+    countAll(p.temporalDepth);
+    countAll(p.bloomImages);
+    countAll(p.hzb);
+    return stats;
 }
 void SdlVulkanRenderDevice::setGpuMemoryBudget(std::size_t n)
 {

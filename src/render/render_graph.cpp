@@ -6,7 +6,10 @@
 #include "tinyengine/render/render_graph.h"
 
 #include <algorithm>
-#include <limits>
+#include <chrono>
+#include <exception>
+#include <iterator>
+#include <numeric>
 #include <queue>
 #include <unordered_set>
 
@@ -49,6 +52,9 @@ std::size_t RenderGraph::addPass(RenderGraphPassDesc pass)
 // 从读写关系建立有向依赖并做拓扑排序，同时计算瞬时资源的首末使用通道以便复用物理槽。
 bool RenderGraph::compile(std::string* error)
 {
+    m_compiled = false;
+    if (error)
+        error->clear();
     m_executionOrder.clear();
     m_lifetimes.assign(m_resources.size(), {});
     m_physicalResourceCount = 0;
@@ -67,53 +73,55 @@ bool RenderGraph::compile(std::string* error)
     const std::size_t passCount = m_passes.size();
     std::vector<std::unordered_set<std::size_t>> edges(passCount);
     std::vector<std::size_t> indegrees(passCount, 0);
-    std::vector<std::size_t> lastWriter(m_resources.size(), std::numeric_limits<std::size_t>::max());
-    std::vector<std::vector<std::size_t>> readers(m_resources.size());
-    std::vector<bool> initialized(m_resources.size(), false);
-    for (std::size_t resource = 0; resource < m_resources.size(); ++resource)
-    {
-        initialized[resource] = m_resources[resource].external;
-        m_lifetimes[resource].firstPass = passCount;
-    }
+    std::vector<std::vector<std::size_t>> writers(m_resources.size());
 
     const auto addEdge = [&](const std::size_t from, const std::size_t to)
     {
         if (from != to && edges[from].insert(to).second)
             ++indegrees[to];
     };
+    // 先收集所有写者。对同一资源的多次写入按声明顺序定义版本，避免把更新误排到初始化之前。
     for (std::size_t passIndex = 0; passIndex < passCount; ++passIndex)
     {
         const auto& pass = m_passes[passIndex];
         if (pass.name.empty())
             return fail("RenderGraph pass name cannot be empty");
+        for (const auto handle : pass.writes)
+        {
+            if (!isValid(handle))
+                return fail("RenderGraph pass '" + pass.name + "' writes an invalid resource");
+            auto& versions = writers[handle.id - 1];
+            if (!versions.empty())
+            {
+                if (versions.back() == passIndex)
+                    continue;
+                addEdge(versions.back(), passIndex);
+            }
+            versions.push_back(passIndex);
+        }
+    }
+    for (std::size_t passIndex = 0; passIndex < passCount; ++passIndex)
+    {
+        const auto& pass = m_passes[passIndex];
         for (const auto handle : pass.reads)
         {
             if (!isValid(handle))
                 return fail("RenderGraph pass '" + pass.name + "' reads an invalid resource");
             const std::size_t resource = handle.id - 1;
-            if (!initialized[resource])
-                return fail("RenderGraph pass '" + pass.name + "' reads resource '" + m_resources[resource].name +
-                            "' before it is written");
-            if (lastWriter[resource] != std::numeric_limits<std::size_t>::max())
-                addEdge(lastWriter[resource], passIndex);
-            readers[resource].push_back(passIndex);
-            m_lifetimes[resource].firstPass = std::min(m_lifetimes[resource].firstPass, passIndex);
-            m_lifetimes[resource].lastPass = std::max(m_lifetimes[resource].lastPass, passIndex);
-        }
-        for (const auto handle : pass.writes)
-        {
-            if (!isValid(handle))
-                return fail("RenderGraph pass '" + pass.name + "' writes an invalid resource");
-            const std::size_t resource = handle.id - 1;
-            if (lastWriter[resource] != std::numeric_limits<std::size_t>::max())
-                addEdge(lastWriter[resource], passIndex);
-            for (const std::size_t reader : readers[resource])
-                addEdge(reader, passIndex);
-            readers[resource].clear();
-            lastWriter[resource] = passIndex;
-            initialized[resource] = true;
-            m_lifetimes[resource].firstPass = std::min(m_lifetimes[resource].firstPass, passIndex);
-            m_lifetimes[resource].lastPass = std::max(m_lifetimes[resource].lastPass, passIndex);
+            const auto& versions = writers[resource];
+            auto next = std::lower_bound(versions.begin(), versions.end(), passIndex);
+            // 导入资源在首次写入前读取帧外旧值（例如上一帧 HZB）。内部资源则等待首个生产者。
+            if (next == versions.begin() && !m_resources[resource].external)
+            {
+                if (next == versions.end() || *next == passIndex)
+                    return fail("RenderGraph pass '" + pass.name + "' reads resource '" + m_resources[resource].name +
+                                "' before it is written");
+                ++next;
+            }
+            if (next != versions.begin())
+                addEdge(*std::prev(next), passIndex);
+            if (next != versions.end())
+                addEdge(passIndex, *next);
         }
     }
 
@@ -131,7 +139,30 @@ bool RenderGraph::compile(std::string* error)
                 ready.push(dependent);
     }
     if (m_executionOrder.size() != passCount)
-        return fail("RenderGraph contains a dependency cycle");
+    {
+        m_executionOrder.clear();
+        const auto blocked = std::find_if(indegrees.begin(), indegrees.end(), [](auto n) { return n != 0; });
+        return fail("RenderGraph contains a dependency cycle blocking pass '" +
+                    m_passes[blocked - indegrees.begin()].name + "'");
+    }
+
+    // 生命周期使用拓扑序中的位置。Pass 索引仍用于查询描述及计时。
+    for (auto& lifetime : m_lifetimes)
+        lifetime.firstPass = passCount;
+    for (std::size_t position = 0; position < passCount; ++position)
+    {
+        const auto& pass = m_passes[m_executionOrder[position]];
+        const auto touch = [&](RenderGraphResourceHandle handle)
+        {
+            auto& lifetime = m_lifetimes[handle.id - 1];
+            lifetime.firstPass = std::min(lifetime.firstPass, position);
+            lifetime.lastPass = position;
+        };
+        for (const auto handle : pass.reads)
+            touch(handle);
+        for (const auto handle : pass.writes)
+            touch(handle);
+    }
 
     struct AliasSlot
     {
@@ -139,8 +170,13 @@ bool RenderGraph::compile(std::string* error)
         std::size_t lastPass = 0;
         std::uint32_t id = 0;
     };
+    // 分配顺序取决于首次使用时间，与资源声明顺序无关。
+    std::vector<std::size_t> resources(m_resources.size());
+    std::iota(resources.begin(), resources.end(), 0);
+    std::stable_sort(resources.begin(), resources.end(), [&](auto a, auto b)
+                     { return m_lifetimes[a].firstPass < m_lifetimes[b].firstPass; });
     std::vector<AliasSlot> slots;
-    for (std::size_t resource = 0; resource < m_resources.size(); ++resource)
+    for (const auto resource : resources)
     {
         auto& lifetime = m_lifetimes[resource];
         if (lifetime.firstPass == passCount)
@@ -177,7 +213,7 @@ bool RenderGraph::compile(std::string* error)
 }
 
 // 执行阶段不再改变图结构；通道异常被转换为带通道名的错误，避免丢失 GPU 工作上下文。
-bool RenderGraph::execute(std::string* error) const
+bool RenderGraph::execute(std::string* error, std::vector<float>* passMilliseconds) const
 {
     if (!m_compiled)
     {
@@ -185,15 +221,48 @@ bool RenderGraph::execute(std::string* error) const
             *error = "RenderGraph must be compiled before execution";
         return false;
     }
+    if (passMilliseconds)
+        passMilliseconds->assign(m_passes.size(), 0.0f);
+    using Clock = std::chrono::steady_clock;
     for (const std::size_t passIndex : m_executionOrder)
     {
         const auto& pass = m_passes[passIndex];
-        if (pass.execute)
-            pass.execute();
+        const auto start = passMilliseconds ? Clock::now() : Clock::time_point{};
+        try
+        {
+            if (pass.execute)
+                pass.execute();
+        }
+        catch (const std::exception& exception)
+        {
+            if (error)
+                *error = "RenderGraph pass '" + pass.name + "' failed: " + exception.what();
+            return false;
+        }
+        catch (...)
+        {
+            if (error)
+                *error = "RenderGraph pass '" + pass.name + "' failed with an unknown exception";
+            return false;
+        }
+        if (passMilliseconds)
+            (*passMilliseconds)[passIndex] = std::chrono::duration<float, std::milli>(Clock::now() - start).count();
     }
     if (error)
         error->clear();
     return true;
+}
+
+void RenderGraph::releaseCallbacks()
+{
+    for (auto& pass : m_passes)
+        pass.execute = {};
+    m_compiled = false;
+}
+
+const RenderGraphPassDesc* RenderGraph::getPass(std::size_t index) const
+{
+    return index < m_passes.size() ? &m_passes[index] : nullptr;
 }
 
 void RenderGraph::reset()

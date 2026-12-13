@@ -229,9 +229,11 @@ bool Engine::initialize(const std::filesystem::path& projectFile, const bool sta
     console.registerCommand("r.TrimGpu",
                             [this](const std::vector<std::string>&)
                             {
-                                if (auto* device = m_renderer.getDevice())
-                                    device->trimGpuResources();
-                                return std::string{"GPU resource caches cleared"};
+                                auto* device = m_renderer.getDevice();
+                                if (!device)
+                                    return std::string{"Render device unavailable"};
+                                device->trimGpuResources();
+                                return std::string{"GPU cache trim scheduled at the next safe frame boundary"};
                             });
     m_context = {&m_logger,        &m_memoryManager,   &m_jobSystem,    &m_resourceManager, &m_world,
                  &m_renderer,      &m_inputSystem,     &m_physicsWorld, &m_audioEngine,     &m_scriptEngine,
@@ -603,12 +605,23 @@ void Engine::Tick(const float rawDeltaTime)
     auto& stats = m_diagnostics.GetStats();
     stats.set("frame.delta_ms", rawDeltaTime * 1000.0);
     stats.set("render.total_ms", profile.totalMilliseconds);
-    stats.set("render.draw_calls", static_cast<double>(m_renderer.getLastDrawCallCount()));
+    stats.set("render.draw_calls", static_cast<double>(profile.submittedDraws));
+    stats.set("render.scene_batches", static_cast<double>(profile.sceneBatches));
+    stats.set("render.queue_ms", profile.queueMilliseconds);
+    stats.set("render.graph_build_ms", profile.graphBuildMilliseconds);
+    stats.set("render.shadow_ms", profile.shadowMilliseconds);
+    stats.set("render.scene_ms", profile.sceneMilliseconds);
+    stats.set("render.post_ms", profile.postMilliseconds);
+    stats.set("render.ui_present_ms", profile.uiPresentMilliseconds);
     stats.set("render.graph_passes", static_cast<double>(profile.graphPasses));
     stats.set("render.graph_physical_resources", static_cast<double>(profile.graphPhysicalResources));
+    stats.set("render.graph_slots", static_cast<double>(profile.graphPhysicalResources));
     stats.set("render.cluster_light_references", static_cast<double>(profile.clusteredLightReferences));
-    stats.set("render.gpu_resident_bytes",
-              m_renderer.getDevice() ? static_cast<double>(m_renderer.getDevice()->getResidentGpuBytes()) : 0.0);
+    const auto gpuMemory = m_renderer.getDevice() ? m_renderer.getDevice()->getGpuMemoryStats() : GpuMemoryStats{};
+    stats.set("render.gpu_resident_bytes", static_cast<double>(gpuMemory.cacheBytes + gpuMemory.glyphAtlasBytes));
+    stats.set("render.gpu_cache_bytes", static_cast<double>(gpuMemory.cacheBytes));
+    stats.set("render.gpu_glyph_atlas_bytes", static_cast<double>(gpuMemory.glyphAtlasBytes));
+    stats.set("render.gpu_render_target_estimated_bytes", static_cast<double>(gpuMemory.renderTargetBytes));
     stats.set("asset.resident_bytes", static_cast<double>(m_assetStreaming.getResidentBytes()));
     stats.set("text.layout_builds", static_cast<double>(m_uiSystem.getTextLayoutBuildCount()));
     if (const auto* device = m_renderer.getDevice())

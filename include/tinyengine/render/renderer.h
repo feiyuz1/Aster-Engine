@@ -131,6 +131,14 @@ struct RenderItem
     std::vector<Mat4> skinMatrices;
     Aabb worldBounds{};
     bool transparent = false;
+    std::uint32_t shadowCascadeMask = 0;
+};
+
+struct GpuMemoryStats
+{
+    std::size_t cacheBytes = 0; // 网格和纹理的预算计费量
+    std::size_t glyphAtlasBytes = 0;
+    std::size_t renderTargetBytes = 0; // 按附件尺寸、格式估算，不含交换链和驱动开销
 };
 
 struct FrameProfile
@@ -142,6 +150,13 @@ struct FrameProfile
     std::size_t graphPasses = 0;
     std::size_t graphPhysicalResources = 0;
     std::size_t clusteredLightReferences = 0;
+    float graphBuildMilliseconds = 0.0f;
+    float postMilliseconds = 0.0f;
+    float uiPresentMilliseconds = 0.0f;
+    std::vector<float> passMilliseconds; // 按渲染图通道索引记录 CPU 耗时。
+    std::size_t sceneBatches = 0;
+    std::array<std::size_t, FrameView::kMaxShadowCascades> shadowCasters{};
+    std::size_t submittedDraws = 0; // 后端绘制命令，包括运行时 UI，排除外部编辑器叠加层。
 };
 
 enum class PostProcessPass
@@ -254,6 +269,11 @@ class RenderDevice
     virtual bool isTaaEnabled() const
     {
         return false;
+    }
+    /// @brief 设备累计记录的绘制命令数，未提供统计的设备返回零。
+    virtual std::uint64_t getSubmittedDrawCount() const
+    {
+        return 0;
     }
     virtual float getLastGpuFrameMilliseconds() const
     {
@@ -378,6 +398,12 @@ class RenderDevice
     /// @brief 执行指定后处理通道。
     /// @param pass 要执行的渲染通道。
     virtual void executePostProcess(PostProcessPass pass) = 0;
+    /// @brief 执行 GTAO 计算和滤波。默认实现继续使用后端独立纹理。
+    /// @param reuseBloomBase 渲染图确认 GTAO 临时结果与 Bloom 第一级可共用同一纹理。
+    virtual void executeGtao(bool /* reuseBloomBase */)
+    {
+        executePostProcess(PostProcessPass::Gtao);
+    }
     /// @brief 结束一帧处理并提交最终结果。
     virtual void endFrame() = 0;
     /// @brief 绘制 `Ui`。
@@ -385,9 +411,14 @@ class RenderDevice
     virtual void drawUi(const std::vector<UIDrawCommand>& commands) = 0;
     /// @brief 将已渲染画面提交到显示设备。
     virtual void present() = 0;
-    /// @brief 获取 `ResidentGpuBytes`。
+    /// @brief 兼容旧统计，返回网格纹理缓存和字形图集之和，不包含渲染目标。
     /// @return 返回计算得到的数值、数量或索引。
     virtual std::size_t getResidentGpuBytes() const = 0;
+    /// @brief 分列缓存预算、字形图集和渲染目标。
+    virtual GpuMemoryStats getGpuMemoryStats() const
+    {
+        return {getResidentGpuBytes(), 0, 0};
+    }
     /// @brief 设置 `GpuMemoryBudget`。
     /// @param bytes 要处理的字节数据或字节数量。
     virtual void setGpuMemoryBudget(std::size_t bytes) = 0;
@@ -475,7 +506,7 @@ class RenderQueue
   public:
     /// @brief 添加 `Item`。
     /// @param item 要处理的单个元素。
-    void addItem(const RenderItem& item);
+    void addItem(RenderItem item);
     /// @brief 按照接口约定对数据排序。
     void sort();
     /// @brief 清空对象保存的状态和数据。
@@ -521,7 +552,7 @@ class Renderer
     /// @brief 渲染 `Frame`。
     /// @param world 要读取或修改的 World。
     void renderFrame(World& world);
-    /// @brief 获取 `LastDrawCallCount`。
+    /// @brief 上一帧的后端绘制命令数。Null 设备沿用场景批次加粒子数量的兼容估计。
     /// @return 返回计算得到的数值、数量或索引。
     std::size_t getLastDrawCallCount() const;
     /// @brief 获取 `FrameView`。
@@ -563,7 +594,7 @@ class Renderer
     /// @brief 获取 `LastFrameProfile`。
     /// @return 返回对应对象的引用；有效期不超过其所属对象。
     const FrameProfile& GetLastFrameProfile() const;
-    /// @brief 获取 `LastRenderGraph`。
+    /// @brief 读取上一帧的渲染图诊断信息，帧内回调已释放，不能回放。
     /// @return 返回对应对象的引用；有效期不超过其所属对象。
     const RenderGraph& GetLastRenderGraph() const;
     /// @brief 设置 `CameraOverride`。
@@ -593,7 +624,7 @@ class Renderer
     std::unordered_map<Entity, std::shared_ptr<DynamicMaterialInstance>> m_dynamicMaterials;
     std::unique_ptr<RenderDevice> m_device;
     RenderQueue m_renderQueue;
-    std::vector<RenderItem> m_shadowItems;
+    std::vector<RenderItem> m_offscreenCasters;
     FrameView m_frameView;
     RenderPath m_renderPath = RenderPath::Deferred;
     RenderPath m_activeRenderPath = RenderPath::Forward;
@@ -621,7 +652,16 @@ class Renderer
     Vec3 m_previousCameraPosition{}, m_previousCameraForward{0, 0, -1};
     bool m_previousCameraOverride = false;
     bool m_hasPreviousView = false;
-    std::unordered_map<Entity, Mat4> m_previousModels;
+    struct PreviousObject
+    {
+        Mat4 model;
+        std::uint64_t meshVersion = 0;
+        std::weak_ptr<const MaterialRenderProxy> proxy;
+        bool wroteDepth = false;
+    };
+    std::unordered_map<Entity, PreviousObject> m_previousObjects;
+    std::size_t m_previousOccluders = 0;
+    Vec2 m_previousViewport{};
     std::uint64_t m_frameNumber = 0;
 };
 } // namespace tinyengine

@@ -204,23 +204,54 @@ void EditorApp::drawPerformance()
             ImGui::TableSetColumnIndex(1);
             ImGui::TextWrapped("%s", value.c_str());
         };
-        stat(localize("Draw Calls", "绘制调用"), std::to_string(renderer->getLastDrawCallCount()));
+        const auto& profile = renderer->GetLastFrameProfile();
+        stat(localize("Draw Calls", "绘制调用"), std::to_string(profile.submittedDraws));
+        stat(localize("Scene Batches", "场景批次"), std::to_string(profile.sceneBatches));
+        stat(localize("CSM Casters", "各级投影物体"), std::to_string(profile.shadowCasters[0]) + " / " +
+                                                        std::to_string(profile.shadowCasters[1]) + " / " +
+                                                        std::to_string(profile.shadowCasters[2]));
         stat(localize("Culled / LOD", "剔除 / LOD"), std::to_string(renderer->getLastCulledCount()) + " / " +
                                                          std::to_string(renderer->getLastLodSwitchCount()));
         std::ostringstream gpu;
         gpu << std::fixed << std::setprecision(2) << (m_device ? m_device->getLastGpuFrameMilliseconds() : 0.0f)
             << " ms";
         stat("GPU", gpu.str());
-        const auto& profile = renderer->GetLastFrameProfile();
+        if (m_device)
+        {
+            const auto memory = m_device->getGpuMemoryStats();
+            constexpr double mib = 1024.0 * 1024.0;
+            std::ostringstream sizes;
+            sizes << std::fixed << std::setprecision(2) << memory.cacheBytes / mib << " / "
+                  << memory.glyphAtlasBytes / mib << " / " << memory.renderTargetBytes / mib << " MiB";
+            stat(localize("Cache / Glyphs / Targets (est.)", "缓存 / 字形 / 渲染目标（估算）"), sizes.str());
+        }
         std::ostringstream cpu;
         cpu << std::fixed << std::setprecision(2) << profile.totalMilliseconds << " ms (" << localize("Queue", "队列")
-            << ' ' << profile.queueMilliseconds << " | " << localize("Shadow", "阴影") << ' '
-            << profile.shadowMilliseconds << " | " << localize("Scene/UI", "场景/UI") << ' '
-            << profile.sceneMilliseconds << ')';
+            << ' ' << profile.queueMilliseconds << " | " << localize("Graph", "建图") << ' '
+            << profile.graphBuildMilliseconds << " | " << localize("Shadow", "阴影") << ' '
+            << profile.shadowMilliseconds << " | " << localize("Scene", "场景") << ' '
+            << profile.sceneMilliseconds << " | " << localize("Post", "后处理") << ' '
+            << profile.postMilliseconds << " | " << localize("UI/Present", "UI/呈现") << ' '
+            << profile.uiPresentMilliseconds << ')';
         stat("CPU", cpu.str());
         stat(localize("Render Graph", "渲染图"),
              std::to_string(profile.graphPasses) + localize(" passes / ", " 个 Pass / ") +
-                 std::to_string(profile.graphPhysicalResources) + localize(" physical resources", " 个物理资源"));
+                 std::to_string(profile.graphPhysicalResources) + localize(" planned slots", " 个规划槽位"));
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        if (ImGui::TreeNodeEx(localize("Pass CPU (ms)", "各 Pass CPU (ms)"), ImGuiTreeNodeFlags_NoTreePushOnOpen))
+        {
+            const auto& graph = renderer->GetLastRenderGraph();
+            for (const auto index : graph.GetExecutionOrder())
+            {
+                const auto* pass = graph.getPass(index);
+                if (!pass || index >= profile.passMilliseconds.size())
+                    continue;
+                std::ostringstream time;
+                time << std::fixed << std::setprecision(3) << profile.passMilliseconds[index];
+                stat(pass->name.c_str(), time.str());
+            }
+        }
         stat(localize("Cluster References", "光簇引用"), std::to_string(profile.clusteredLightReferences));
         stat("HZB", std::to_string((m_device ? m_device->getHzbLevelCount() : 0)) + localize(" levels", " 级"));
         stat(localize("GPU Driven", "GPU 驱动"),

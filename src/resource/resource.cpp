@@ -358,6 +358,12 @@ void Resource::setState(const ResourceState state, std::string error)
     {
         std::lock_guard<std::mutex> lock(m_stateMutex);
         m_error = std::move(error);
+        if (state == ResourceState::Loaded)
+        {
+            // 版本在 Loaded 之前发布。同一路径重新创建对象、原对象重新加载均产生新版本。
+            static std::atomic<std::uint64_t> nextVersion{1};
+            m_contentVersion.store(nextVersion.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
+        }
         m_state.store(state);
     }
     m_stateCv.notify_all();

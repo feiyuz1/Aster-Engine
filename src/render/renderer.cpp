@@ -67,9 +67,9 @@ void NullRenderDevice::setGpuMemoryBudget(const std::size_t bytes)
 }
 void NullRenderDevice::trimGpuResources() {}
 
-void RenderQueue::addItem(const RenderItem& item)
+void RenderQueue::addItem(RenderItem item)
 {
-    m_items.push_back(item);
+    m_items.push_back(std::move(item));
 }
 void RenderQueue::sort()
 {
@@ -137,45 +137,105 @@ Aabb transformBounds(const Aabb& bounds, const Mat4& matrix)
     return {worldCenter - worldExtent, worldCenter + worldExtent};
 }
 
-std::vector<std::vector<RenderItem>> BuildInstanceBatches(const std::vector<RenderItem>& items)
+// Single draws borrow the sorted queue (including skin matrices). Only real instance draws
+// need a contiguous vector for the device API.
+struct DrawBatch
 {
-    std::vector<std::vector<RenderItem>> batches;
+    const RenderItem* first;
+    std::vector<RenderItem> instances;
+    std::uint32_t anyCascade;
+    std::uint32_t allCascades;
+};
+
+struct BatchList
+{
+    std::vector<DrawBatch> batches;
     std::unordered_map<std::size_t, std::vector<std::size_t>> lookup;
-    for (const auto& item : items)
+
+    void add(const RenderItem& item)
     {
-        if (item.transparent || !item.skinMatrices.empty() || !item.mesh)
+        if (!item.transparent && item.skinMatrices.empty() && item.mesh)
         {
-            batches.push_back({item});
+            const auto key = std::hash<const void*>{}(item.mesh.get()) ^
+                             (item.materialProxy ? item.materialProxy->valueHash
+                                                 : std::hash<const void*>{}(item.material.get()));
+            auto& candidates = lookup[key];
+            for (const auto index : candidates)
+            {
+                auto& batch = batches[index];
+                const auto& first = *batch.first;
+                if (first.mesh != item.mesh || bool(first.materialProxy) != bool(item.materialProxy))
+                    continue;
+                if (item.materialProxy ? first.materialProxy->canonicalValueContent !=
+                                             item.materialProxy->canonicalValueContent
+                                       : first.material != item.material)
+                    continue;
+                if (batch.instances.empty())
+                    batch.instances.push_back(first);
+                batch.instances.push_back(item);
+                batch.anyCascade |= item.shadowCascadeMask;
+                batch.allCascades &= item.shadowCascadeMask;
+                return;
+            }
+            candidates.push_back(batches.size());
+        }
+        batches.push_back({&item, {}, item.shadowCascadeMask, item.shadowCascadeMask});
+    }
+};
+
+void drawSceneBatches(RenderDevice& device, const BatchList& list)
+{
+    for (const auto& batch : list.batches)
+        if (batch.instances.empty())
+            device.draw(*batch.first);
+        else
+            device.drawInstanced(batch.instances);
+}
+
+std::size_t drawCascade(RenderDevice& device, const BatchList& list, std::size_t cascade,
+                        std::vector<RenderItem>& scratch)
+{
+    const auto bit = 1u << cascade;
+    std::size_t count = 0;
+    for (const auto& batch : list.batches)
+    {
+        if (!(batch.anyCascade & bit))
+            continue;
+        if (batch.instances.empty())
+        {
+            device.drawShadow(*batch.first);
+            ++count;
             continue;
         }
-        const auto key =
-            std::hash<std::string>{}(item.mesh->GetPath()) ^
-            (item.materialProxy ? item.materialProxy->valueHash
-                                : std::hash<std::string>{}(item.material ? item.material->GetPath() : std::string{}));
-        auto& candidates = lookup[key];
-        const auto found = std::find_if(candidates.begin(), candidates.end(),
-                                        [&](auto index)
-                                        {
-                                            const auto& first = batches[index].front();
-                                            if (first.mesh->GetPath() != item.mesh->GetPath() ||
-                                                bool(first.materialProxy) != bool(item.materialProxy))
-                                                return false;
-                                            if (item.materialProxy)
-                                                return first.materialProxy->canonicalValueContent ==
-                                                       item.materialProxy->canonicalValueContent;
-                                            return (first.material ? first.material->GetPath() : std::string{}) ==
-                                                   (item.material ? item.material->GetPath() : std::string{});
-                                        });
-        if (found == candidates.end())
+        const auto* selected = &batch.instances;
+        if (!(batch.allCascades & bit))
         {
-            candidates.push_back(batches.size());
-            batches.push_back({item});
+            scratch.clear();
+            for (const auto& item : batch.instances)
+                if (item.shadowCascadeMask & bit)
+                    scratch.push_back(item);
+            selected = &scratch;
         }
+        count += selected->size();
+        if (selected->size() == 1)
+            device.drawShadow(selected->front());
         else
-            batches[*found].push_back(item);
+            device.drawShadowInstanced(*selected);
     }
-    return batches;
+    return count;
 }
+
+template <typename T> struct FrameAssets
+{
+    std::unordered_map<std::string, std::shared_ptr<T>> cache;
+    std::shared_ptr<T> load(ResourceManager& resources, const std::string& path)
+    {
+        auto [it, inserted] = cache.try_emplace(path);
+        if (inserted)
+            it->second = resources.load<T>(path);
+        return it->second;
+    }
+};
 
 float halton(std::uint64_t index, const std::uint32_t base)
 {
@@ -218,11 +278,12 @@ bool Renderer::initialize(std::unique_ptr<RenderDevice> device)
 void Renderer::shutdown()
 {
     m_renderQueue.clear();
-    m_shadowItems.clear();
+    m_offscreenCasters.clear();
     m_lastLodSwitches = 0;
     m_lastCulled = 0;
     m_renderGraph.reset();
-    m_previousModels.clear();
+    m_previousObjects.clear();
+    m_previousOccluders = 0;
     m_dynamicMaterials.clear();
     m_hasPreviousView = false;
     m_frameNumber = 0;
@@ -252,7 +313,7 @@ void Renderer::buildRenderQueue(World& world)
         else
             ++it;
     m_renderQueue.clear();
-    m_shadowItems.clear();
+    m_offscreenCasters.clear();
     m_lastCulled = 0;
     m_lastLodSwitches = 0;
     Vec3 cameraPosition{0.0f, 0.0f, 5.0f};
@@ -309,6 +370,9 @@ void Renderer::buildRenderQueue(World& world)
                                        dot(cameraForward, m_previousCameraForward) < 0.95f ||
                                        matrixDifference(unjitteredProjection, m_previousProjection) > 0.00001f;
     const Vec2 viewport = m_device ? m_device->getViewportSize() : Vec2{1280.0f, 720.0f};
+    if (viewport.x != m_previousViewport.x || viewport.y != m_previousViewport.y)
+        m_frameView.resetTemporalHistory = true;
+    m_frameView.occlusionHistoryValid &= !m_frameView.resetTemporalHistory;
     const std::uint64_t jitterIndex = m_frameNumber % 8 + 1;
     // 编辑和点选需要稳定投影；关闭 TAA 时不得继续抖动画面。
     m_frameView.temporalJitter = {};
@@ -396,6 +460,12 @@ void Renderer::buildRenderQueue(World& world)
     }
     m_frameView.lightViewProjection = m_frameView.shadowViewProjections[0];
 
+    // Deduplicate ResourceManager locks and path normalization within this extraction only.
+    FrameAssets<MeshResource> meshes;
+    FrameAssets<MaterialResource> materials;
+    FrameAssets<TextureResource> textures;
+    std::unordered_map<std::string, std::shared_ptr<const MaterialRenderProxy>> staticProxies;
+    std::size_t occluders = 0;
     world.GetComponentManager().ForEach<MeshComponent>(
         [&](const Entity entity, MeshComponent& meshComponent)
         {
@@ -404,7 +474,7 @@ void Renderer::buildRenderQueue(World& world)
             if (const auto* active = world.GetComponent<ActiveComponent>(entity); active && !active->active)
                 return;
             auto loadTexture = [&](const std::string& path)
-            { return path.empty() ? std::shared_ptr<TextureResource>{} : m_resources->load<TextureResource>(path); };
+            { return path.empty() ? std::shared_ptr<TextureResource>{} : textures.load(*m_resources, path); };
             const Mat4 model = world.getWorldMatrix(entity);
             const Vec3 position{model.at(0, 3), model.at(1, 3), model.at(2, 3)};
             const Vec3 offset = position - cameraPosition;
@@ -423,7 +493,7 @@ void Renderer::buildRenderQueue(World& world)
                     ++m_lastLodSwitches;
                 }
             }
-            auto mesh = m_resources->load<MeshResource>(meshPath);
+            auto mesh = meshes.load(*m_resources, meshPath);
             if (!mesh)
                 return;
             const Aabb bounds = transformBounds(mesh->GetBounds(), model);
@@ -431,24 +501,45 @@ void Renderer::buildRenderQueue(World& world)
             // 蒙皮可能超出静态网格包围盒；没有动态包围盒时保守保留，避免动画被误剔除。
             const bool skinned = animation && !animation->skinMatrices.empty();
             const bool sceneVisible = skinned || intersectsFrustum(bounds, unjitteredViewProjection);
-            bool castsShadow = skinned;
-            for (const auto& shadowMatrix : m_frameView.shadowViewProjections)
-                castsShadow = castsShadow || intersectsFrustum(bounds, shadowMatrix);
+            std::uint32_t cascadeMask = 0;
+            for (std::size_t i = 0; i < m_frameView.shadowViewProjections.size(); ++i)
+                if (skinned || intersectsFrustum(bounds, m_frameView.shadowViewProjections[i]))
+                    cascadeMask |= 1u << i;
             if (!sceneVisible)
                 ++m_lastCulled;
-            if (!sceneVisible && !castsShadow)
+            if (!sceneVisible && !cascadeMask)
                 return;
-            auto material = m_resources->load<MaterialResource>(meshComponent.materialPath);
-            const auto dynamic = m_dynamicMaterials.find(entity);
-            auto proxy = m_materialSystem->BuildProxy(
-                meshComponent.materialPath, dynamic == m_dynamicMaterials.end() ? nullptr : dynamic->second.get());
+            const auto& path = meshComponent.materialPath;
+            auto material = materials.load(*m_resources, path);
+            std::shared_ptr<const MaterialRenderProxy> proxy;
+            if (const auto dynamic = m_dynamicMaterials.find(entity); dynamic != m_dynamicMaterials.end())
+                proxy = m_materialSystem->BuildProxy(path, dynamic->second.get());
+            else
+            {
+                auto [it, inserted] = staticProxies.try_emplace(path);
+                if (inserted)
+                    it->second = m_materialSystem->BuildProxy(path);
+                proxy = it->second;
+            }
             const bool transparent = proxy && proxy->state.blendMode == MaterialBlendMode::Alpha;
             RenderItem item;
             item.entity = entity;
             item.distanceToCamera = distance;
             item.model = model;
-            const auto previousModel = m_previousModels.find(entity);
-            item.previousModel = previousModel != m_previousModels.end() ? previousModel->second : item.model;
+            item.shadowCascadeMask = cascadeMask;
+            const auto previous = m_previousObjects.find(entity);
+            const bool known = m_hasPreviousView && previous != m_previousObjects.end();
+            item.previousModel = known ? previous->second.model : item.model;
+            // Previous depth is unsafe after an occluder moves, changes geometry/material or disappears.
+            // A skinned pose can change even when its model matrix is constant.
+            if (sceneVisible && !transparent)
+            {
+                ++occluders;
+                if (!known || !previous->second.wroteDepth || skinned || !proxy ||
+                    previous->second.meshVersion != mesh->getContentVersion() || previous->second.proxy.lock() != proxy ||
+                    previous->second.model.data != model.data)
+                    m_frameView.occlusionHistoryValid = false;
+            }
             item.worldBounds = bounds;
             if (animation)
                 item.skinMatrices = animation->skinMatrices;
@@ -467,24 +558,30 @@ void Renderer::buildRenderQueue(World& world)
             }
             item.material = std::move(material);
             if (sceneVisible)
-                m_renderQueue.addItem(item);
-            if (castsShadow)
-                m_shadowItems.push_back(std::move(item));
+                m_renderQueue.addItem(std::move(item));
+            else
+                m_offscreenCasters.push_back(std::move(item));
         });
+    if (occluders != m_previousOccluders)
+        m_frameView.occlusionHistoryValid = false;
     m_renderQueue.sort();
+    // A queue built for inspection alone must never authorize sampling unwritten history.
+    m_hasPreviousView = false;
+    m_previousOccluders = occluders;
+    m_previousViewport = viewport;
     m_previousViewProjection = currentViewProjection;
     m_previousUnjitteredViewProjection = unjitteredViewProjection;
     m_previousProjection = unjitteredProjection;
     m_previousCameraPosition = cameraPosition;
     m_previousCameraForward = cameraForward;
     m_previousCameraOverride = m_cameraOverrideEnabled;
-    m_hasPreviousView = true;
-    m_previousModels.clear();
+    m_previousObjects.clear();
     for (const auto& item : m_renderQueue.GetItems())
-        m_previousModels[item.entity] = item.model;
-    for (const auto& item : m_shadowItems)
-        m_previousModels[item.entity] = item.model;
-    ++m_frameNumber;
+        m_previousObjects.emplace(item.entity, PreviousObject{item.model, item.mesh->getContentVersion(),
+                                                              item.materialProxy, !item.transparent});
+    for (const auto& item : m_offscreenCasters)
+        m_previousObjects.emplace(item.entity, PreviousObject{item.model, item.mesh->getContentVersion(),
+                                                              item.materialProxy, false});
 }
 
 // 每帧重建 RenderGraph，明确表达阴影、深度层级、场景、GTAO、Bloom、TAA 和色调映射的依赖。
@@ -503,162 +600,138 @@ void Renderer::renderFrame(World& world)
         m_activeRenderPath = path;
     }
     buildRenderQueue(world);
-    const auto queueEnd = std::chrono::steady_clock::now();
-    const auto batches = BuildInstanceBatches(m_renderQueue.GetItems());
-    const auto shadowBatches = BuildInstanceBatches(m_shadowItems);
+    FrameProfile profile;
+    BatchList deferred, forward, shadow;
+    for (const auto& item : m_renderQueue.GetItems())
+    {
+        const auto& proxy = item.materialProxy;
+        if (path == RenderPath::Deferred && !item.transparent && proxy && proxy->compiled &&
+            proxy->legacyShaderPath.empty())
+            deferred.add(item);
+        else
+            forward.add(item);
+        if (item.shadowCascadeMask)
+            shadow.add(item);
+    }
+    for (const auto& item : m_offscreenCasters)
+        shadow.add(item);
+    std::vector<RenderItem> cascadeScratch;
     const auto particles = m_vfxSystem ? m_vfxSystem->BuildParticleList() : std::vector<Particle>{};
     const auto gpuEmitters = m_vfxSystem ? m_vfxSystem->BuildGpuEmitterList() : std::vector<GpuParticleEmitter>{};
-    std::size_t particleCount = particles.size();
-    for (const auto& emitter : gpuEmitters)
-        particleCount += emitter.settings.maximumParticles;
+    const auto queueEnd = std::chrono::steady_clock::now();
 
-    m_renderGraph.reset();
-    const auto shadow0 =
-        m_renderGraph.createResource({RenderGraphResourceType::Texture, "ShadowCascade0", 2048, 2048, 1, 1});
-    const auto shadow1 =
-        m_renderGraph.createResource({RenderGraphResourceType::Texture, "ShadowCascade1", 2048, 2048, 1, 1});
-    const auto shadow2 =
-        m_renderGraph.createResource({RenderGraphResourceType::Texture, "ShadowCascade2", 2048, 2048, 1, 1});
+    RenderGraph graph;
+    std::array<RenderGraphResourceHandle, FrameView::kMaxShadowCascades> shadows;
+    for (std::size_t i = 0; i < shadows.size(); ++i)
+        shadows[i] = graph.createResource({RenderGraphResourceType::Texture, "ShadowCascade" + std::to_string(i),
+                                           FrameView::kShadowMapResolution, FrameView::kShadowMapResolution, 1, 1});
     const Vec2 viewport = m_device->getViewportSize();
-    const auto hdr = m_renderGraph.createResource({RenderGraphResourceType::Texture, "SceneHDR",
-                                                   static_cast<std::uint32_t>(viewport.x),
-                                                   static_cast<std::uint32_t>(viewport.y), 1, 2});
-    const auto ambient = m_renderGraph.createResource({RenderGraphResourceType::Texture, "SceneAmbient",
-                                                       static_cast<std::uint32_t>(viewport.x),
-                                                       static_cast<std::uint32_t>(viewport.y), 1, 2});
-    const auto depth = m_renderGraph.createResource({RenderGraphResourceType::Texture, "SceneDepth",
-                                                     static_cast<std::uint32_t>(viewport.x),
-                                                     static_cast<std::uint32_t>(viewport.y), 1, 3});
-    const auto velocity = m_renderGraph.createResource({RenderGraphResourceType::Texture, "MotionVectors",
-                                                        static_cast<std::uint32_t>(viewport.x),
-                                                        static_cast<std::uint32_t>(viewport.y), 1, 4});
-    const auto hzb = m_renderGraph.createResource({RenderGraphResourceType::Texture, "HierarchicalDepth",
-                                                   static_cast<std::uint32_t>(viewport.x),
-                                                   static_cast<std::uint32_t>(viewport.y), 1, 5});
-    const auto gtao = m_renderGraph.createResource({RenderGraphResourceType::Texture, "GTAO",
-                                                    static_cast<std::uint32_t>(viewport.x / 2),
-                                                    static_cast<std::uint32_t>(viewport.y / 2), 1, 6});
-    const auto bloom = m_renderGraph.createResource({RenderGraphResourceType::Texture, "BloomPyramid",
-                                                     static_cast<std::uint32_t>(viewport.x / 2),
-                                                     static_cast<std::uint32_t>(viewport.y / 2), 5, 2});
-    const auto history = m_renderGraph.importResource({RenderGraphResourceType::Texture, "TemporalHistory",
-                                                       static_cast<std::uint32_t>(viewport.x),
-                                                       static_cast<std::uint32_t>(viewport.y), 1, 2});
-    const auto resolved = m_renderGraph.createResource({RenderGraphResourceType::Texture, "TemporalResolvedHDR",
-                                                        static_cast<std::uint32_t>(viewport.x),
-                                                        static_cast<std::uint32_t>(viewport.y), 1, 2});
-    const auto output = m_renderGraph.importResource({RenderGraphResourceType::Texture, "SceneOutput",
-                                                      static_cast<std::uint32_t>(viewport.x),
-                                                      static_cast<std::uint32_t>(viewport.y), 1, 7});
-
-    const std::array<RenderGraphResourceHandle, 3> shadows{shadow0, shadow1, shadow2};
-    for (std::size_t cascade = 0; cascade < shadows.size(); ++cascade)
-        m_renderGraph.addPass({"Shadow Cascade " + std::to_string(cascade),
-                               {},
-                               {shadows[cascade]},
-                               [&, cascade]
-                               {
-                                   m_device->beginShadowPass(m_frameView, cascade);
-                                   for (const auto& batch : shadowBatches)
-                                       if (batch.size() > 1)
-                                           m_device->drawShadowInstanced(batch);
-                                       else
-                                           m_device->drawShadow(batch.front());
-                                   m_device->endShadowPass();
-                               }});
-    const auto drawBatches = [&](const std::vector<std::vector<RenderItem>>& selected)
+    const auto width = static_cast<std::uint32_t>(std::max(1.0f, viewport.x));
+    const auto height = static_cast<std::uint32_t>(std::max(1.0f, viewport.y));
+    const auto screen = [&](const char* name, std::uint32_t format)
+    { return RenderGraphResourceDesc{RenderGraphResourceType::Texture, name, width, height, 1, format}; };
+    const auto hdr = graph.createResource(screen("SceneHDR", 2));
+    const auto ambient = graph.createResource(screen("SceneAmbient", 2));
+    const auto depth = graph.createResource(screen("SceneDepth", 3));
+    const auto velocity = graph.createResource(screen("MotionVectors", 4));
+    // Both backends sample the previous pyramid during culling, then overwrite it after geometry.
+    const auto hzb = graph.importResource({RenderGraphResourceType::Texture, "HierarchicalDepth",
+                                           (width + 1) / 2, (height + 1) / 2, 1, 5});
+    const auto gtao = graph.createResource({RenderGraphResourceType::Texture, "GTAO", std::max(1u, width / 2),
+                                            std::max(1u, height / 2), 1, 6});
+    // Model the RGBA16F base level. Smaller bloom levels are private to the backend.
+    const auto halfHdr = [&](const char* name)
     {
-        for (const auto& batch : selected)
-            if (batch.size() > 1)
-                m_device->drawInstanced(batch);
-            else
-                m_device->draw(batch.front());
+        return graph.createResource({RenderGraphResourceType::Texture, name, std::max(1u, width / 2),
+                                     std::max(1u, height / 2), 1, 2});
     };
-    std::vector<RenderItem> deferredItems, forwardItems;
-    std::vector<std::vector<RenderItem>> deferredBatches, forwardBatches;
+    const auto gtaoRaw = halfHdr("GTAORaw");
+    const auto bloom = halfHdr("BloomLevel0");
+    // Each temporal slot groups the backend's color + depth pair. Tone mapping reads the new color.
+    const auto history = graph.importResource(screen("TemporalHistoryColorDepth", 8));
+    const auto resolved = graph.importResource(screen("TemporalResolvedColorDepth", 8));
+    const auto output = graph.importResource(screen("SceneOutput", 7));
+
+    for (std::size_t cascade = 0; cascade < shadows.size(); ++cascade)
+        graph.addPass({"Shadow Cascade " + std::to_string(cascade),
+                       {},
+                       {shadows[cascade]},
+                       [&, cascade]
+                       {
+                           m_device->beginShadowPass(m_frameView, cascade);
+                           profile.shadowCasters[cascade] = drawCascade(*m_device, shadow, cascade, cascadeScratch);
+                           m_device->endShadowPass();
+                       }});
+    const auto drawForward = [&]
+    {
+        drawSceneBatches(*m_device, forward);
+        m_device->drawParticles(particles);
+        m_device->drawGpuParticles(gpuEmitters);
+    };
+    const auto setupScene = [&]
+    {
+        m_device->beginFrame(m_frameView);
+        m_device->drawSkybox();
+    };
+    const auto sceneStart = graph.getPassCount();
     if (path == RenderPath::Deferred)
     {
-        for (const auto& item : m_renderQueue.GetItems())
-        {
-            const auto& proxy = item.materialProxy;
-            if (!item.transparent && proxy && proxy->compiled && proxy->legacyShaderPath.empty())
-                deferredItems.push_back(item);
-            else
-                forwardItems.push_back(item);
-        }
-        deferredBatches = BuildInstanceBatches(deferredItems);
-        forwardBatches = BuildInstanceBatches(forwardItems);
         std::array<RenderGraphResourceHandle, 4> surface;
         const char* names[] = {"GBufferBaseColorOpacity", "GBufferNormalRoughness", "GBufferEmissiveMetallic",
                                "GBufferMaterialFlags"};
         for (std::size_t i = 0; i < surface.size(); ++i)
-            surface[i] = m_renderGraph.createResource(
-                {RenderGraphResourceType::Texture, names[i], static_cast<std::uint32_t>(viewport.x),
-                 static_cast<std::uint32_t>(viewport.y), 1, i == 3 ? 102u : 101u});
-        m_renderGraph.addPass({"Scene Setup",
-                               {},
-                               {hdr, ambient, depth, velocity},
-                               [&]
-                               {
-                                   m_device->beginFrame(m_frameView);
-                                   m_device->drawSkybox();
-                               }});
-        m_renderGraph.addPass({"GBuffer Geometry",
-                               {depth},
-                               {surface[0], surface[1], surface[2], surface[3], depth, velocity},
-                               [&]
-                               {
-                                   m_device->beginGBufferPass();
-                                   drawBatches(deferredBatches);
-                                   m_device->endGBufferPass();
-                               }});
-        m_renderGraph.addPass({"Deferred Lighting",
-                               {surface[0], surface[1], surface[2], surface[3], depth, shadow0, shadow1, shadow2},
-                               {hdr, ambient},
-                               [&] { m_device->executeDeferredLighting(); }});
-        m_renderGraph.addPass({"Forward Compatibility",
-                               {hdr, ambient, depth, velocity},
-                               {hdr, ambient, depth, velocity},
-                               [&]
-                               {
-                                   drawBatches(forwardBatches);
-                                   m_device->drawParticles(particles);
-                                   m_device->drawGpuParticles(gpuEmitters);
-                               }});
+            surface[i] = graph.createResource(screen(names[i], i == 3 ? 102u : 101u));
+        graph.addPass({"Scene Setup", {}, {hdr, ambient, depth, velocity}, setupScene});
+        graph.addPass({"GBuffer Geometry",
+                       {depth, hzb},
+                       {surface[0], surface[1], surface[2], surface[3], depth, velocity},
+                       [&]
+                       {
+                           m_device->beginGBufferPass();
+                           drawSceneBatches(*m_device, deferred);
+                           m_device->endGBufferPass();
+                       }});
+        graph.addPass({"Deferred Lighting",
+                       {surface[0], surface[1], surface[2], surface[3], depth, shadows[0], shadows[1], shadows[2]},
+                       {hdr, ambient},
+                       [&] { m_device->executeDeferredLighting(); }});
+        graph.addPass({"Forward Compatibility",
+                       {hdr, ambient, depth, velocity, hzb, shadows[0], shadows[1], shadows[2]},
+                       {hdr, ambient, depth, velocity},
+                       drawForward});
     }
     else
     {
-        m_renderGraph.addPass({"Forward+ Scene",
-                               {shadow0, shadow1, shadow2},
-                               {hdr, ambient, depth, velocity},
-                               [&]
-                               {
-                                   m_device->beginFrame(m_frameView);
-                                   m_device->drawSkybox();
-                                   drawBatches(batches);
-                                   m_device->drawParticles(particles);
-                                   m_device->drawGpuParticles(gpuEmitters);
-                               }});
+        graph.addPass({"Forward+ Scene",
+                       {shadows[0], shadows[1], shadows[2], hzb},
+                       {hdr, ambient, depth, velocity},
+                       [&]
+                       {
+                           setupScene();
+                           drawForward();
+                       }});
     }
-    m_renderGraph.addPass(
-        {"GPU HZB", {depth}, {hzb}, [&] { m_device->executePostProcess(PostProcessPass::HierarchicalDepth); }});
-    m_renderGraph.addPass({"GTAO", {depth, hzb}, {gtao}, [&] { m_device->executePostProcess(PostProcessPass::Gtao); }});
-    m_renderGraph.addPass(
-        {"Bloom Pyramid", {hdr}, {bloom}, [&] { m_device->executePostProcess(PostProcessPass::Bloom); }});
-    m_renderGraph.addPass({"Motion Vector TAA", {hdr, ambient, depth, velocity, gtao, bloom, history}, {resolved}, [&] {
-                               m_device->executePostProcess(PostProcessPass::TemporalResolve);
-                           }});
-    m_renderGraph.addPass(
-        {"Tone Map", {resolved}, {output}, [&] { m_device->executePostProcess(PostProcessPass::ToneMap); }, true});
+    const auto postStart = graph.getPassCount();
+    graph.addPass({"GPU HZB", {depth}, {hzb},
+                   [&] { m_device->executePostProcess(PostProcessPass::HierarchicalDepth); }, true});
+    graph.addPass({"GTAO", {depth}, {gtaoRaw, gtao}, [&]
+                   {
+                       const auto* raw = graph.getLifetime(gtaoRaw);
+                       const auto* base = graph.getLifetime(bloom);
+                       m_device->executeGtao(raw && base && raw->aliasSlot != 0 && raw->aliasSlot == base->aliasSlot);
+                   }});
+    graph.addPass({"Bloom Pyramid", {hdr}, {bloom}, [&] { m_device->executePostProcess(PostProcessPass::Bloom); }});
+    graph.addPass({"Motion Vector TAA", {hdr, ambient, depth, velocity, gtao, bloom, history}, {resolved},
+                   [&] { m_device->executePostProcess(PostProcessPass::TemporalResolve); }, true});
+    graph.addPass({"Tone Map", {resolved}, {output}, [&] { m_device->executePostProcess(PostProcessPass::ToneMap); },
+                   true});
     // 复古像素化作为独立通道追加在 ToneMap 之后：只影响最终 LDR 画面，
     // 不参与 TAA/Bloom 的历史缓冲，因此可以在运行时任意开关而不产生重影。
     if (m_device->isRetroPostProcessEnabled())
     {
-        const auto retroOutput = m_renderGraph.importResource({RenderGraphResourceType::Texture, "RetroOutput",
-                                                               static_cast<std::uint32_t>(viewport.x),
-                                                               static_cast<std::uint32_t>(viewport.y), 1, 7});
-        m_renderGraph.addPass({"Retro Pixelate", {output}, {retroOutput},
-                               [&] { m_device->executePostProcess(PostProcessPass::Pixelate); }, true});
+        const auto retroOutput = graph.importResource(screen("RetroOutput", 7));
+        graph.addPass({"Retro Pixelate", {output}, {retroOutput},
+                       [&] { m_device->executePostProcess(PostProcessPass::Pixelate); }, true});
     }
     const auto drawRuntimeUi = [&]
     {
@@ -669,46 +742,62 @@ void Renderer::renderFrame(World& world)
         }
     };
     std::string graphError;
-    if (!m_renderGraph.compile(&graphError) || !m_renderGraph.execute(&graphError))
-    {
-        if (m_logger)
-            m_logger->error(graphError);
-        // 失败帧也必须完成 ImGui 帧和 Present：跳过会让按键/点击的边沿状态跨帧丢失，出现丢键与粘滞。
-        // EndFrame 会把目标切回窗口默认帧缓冲并清屏，编辑器 overlay 在其上绘制控制台错误信息。
-        drawRuntimeUi();
-        m_device->endFrame();
-        if (m_overlayCallback)
-            m_overlayCallback();
-        m_device->present();
-        return;
-    }
-    const auto shadowEnd = std::chrono::steady_clock::now();
-    // 将运行时 UI 叠加到最终场景纹理，随后统一呈现给独立窗口或编辑器。
+    const auto drawStart = m_device->getSubmittedDrawCount();
+    const bool compiled = graph.compile(&graphError);
+    const auto graphReady = std::chrono::steady_clock::now();
+    const bool rendered = compiled && graph.execute(&graphError, &profile.passMilliseconds);
+    graph.releaseCallbacks();
+    m_hasPreviousView = rendered;
+    if (!rendered && m_logger)
+        m_logger->error(graphError);
+    ++m_frameNumber;
+
+    // Always finish UI and presentation so the editor can report a failed pass and process input.
+    const auto uiStart = std::chrono::steady_clock::now();
     drawRuntimeUi();
     m_device->endFrame();
+    profile.submittedDraws = static_cast<std::size_t>(m_device->getSubmittedDrawCount() - drawStart);
     if (m_overlayCallback)
         m_overlayCallback();
     m_device->present();
-    const auto sceneEnd = std::chrono::steady_clock::now();
+    const auto frameEnd = std::chrono::steady_clock::now();
+    // The overlay reads the previous completed graph and its matching profile together.
+    m_renderGraph = std::move(graph);
     if (path == RenderPath::Deferred && !m_device->supportsDeferredRendering())
     {
         m_activeRenderPath = RenderPath::Forward;
         m_hasPreviousView = false;
     }
-    m_lastDrawCalls = (path == RenderPath::Deferred ? deferredBatches.size() + forwardBatches.size() : batches.size()) +
-                      particleCount;
     const auto milliseconds = [](const auto start, const auto end)
     { return std::chrono::duration<float, std::milli>(end - start).count(); };
-    m_lastFrameProfile = {milliseconds(totalStart, queueEnd),
-                          milliseconds(queueEnd, shadowEnd),
-                          milliseconds(shadowEnd, sceneEnd),
-                          milliseconds(totalStart, sceneEnd),
-                          m_renderGraph.getPassCount(),
-                          m_renderGraph.getPhysicalResourceCount(),
-                          m_frameView.clusteredLights.lightIndices.size()};
-    // 首帧和周期诊断保留可观测性；禁止正常运行时每帧写磁盘日志。
+    profile.queueMilliseconds = milliseconds(totalStart, queueEnd);
+    profile.graphBuildMilliseconds = milliseconds(queueEnd, graphReady);
+    for (std::size_t i = 0; i < profile.passMilliseconds.size(); ++i)
+    {
+        if (i < sceneStart)
+            profile.shadowMilliseconds += profile.passMilliseconds[i];
+        else if (i < postStart)
+            profile.sceneMilliseconds += profile.passMilliseconds[i];
+        else
+            profile.postMilliseconds += profile.passMilliseconds[i];
+    }
+    profile.uiPresentMilliseconds = milliseconds(uiStart, frameEnd);
+    profile.totalMilliseconds = milliseconds(totalStart, frameEnd);
+    profile.graphPasses = m_renderGraph.getPassCount();
+    profile.graphPhysicalResources = m_renderGraph.getPhysicalResourceCount();
+    profile.clusteredLightReferences = m_frameView.clusteredLights.lightIndices.size();
+    profile.sceneBatches = deferred.batches.size() + forward.batches.size();
+    m_lastDrawCalls = profile.submittedDraws;
+    if (m_device->getBackend() == RenderBackend::Null)
+    {
+        // Preserve the legacy submission estimate for headless callers without a GPU counter.
+        m_lastDrawCalls = profile.sceneBatches + particles.size();
+        for (const auto& emitter : gpuEmitters)
+            m_lastDrawCalls += emitter.settings.maximumParticles;
+    }
+    m_lastFrameProfile = std::move(profile);
     if (m_logger && (m_frameNumber == 1 || m_frameNumber % 300 == 0))
-        m_logger->debug("RenderFrame draw calls: " + std::to_string(m_lastDrawCalls));
+        m_logger->debug("RenderFrame draw calls: " + std::to_string(m_lastFrameProfile.submittedDraws));
 }
 
 std::size_t Renderer::getLastDrawCallCount() const

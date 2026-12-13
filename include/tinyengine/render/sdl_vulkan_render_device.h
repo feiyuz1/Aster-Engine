@@ -43,11 +43,13 @@ class SdlVulkanRenderDevice final : public RenderDevice
     void drawParticles(const std::vector<Particle>&) override;
     void drawGpuParticles(const std::vector<GpuParticleEmitter>&) override;
     void executePostProcess(PostProcessPass) override;
+    void executeGtao(bool reuseBloomBase) override;
     void endFrame() override;
     void drawUi(const std::vector<UIDrawCommand>&) override;
     void present() override;
     bool validateMaterial(const CompiledMaterial&, std::vector<MaterialDiagnostic>&) override;
     std::size_t getResidentGpuBytes() const override;
+    GpuMemoryStats getGpuMemoryStats() const override;
     void setGpuMemoryBudget(std::size_t) override;
     void trimGpuResources() override;
     bool usesTemporalJitter() const override;
@@ -86,6 +88,7 @@ class SdlVulkanRenderDevice final : public RenderDevice
     bool isSsaoEnabled() const;
     void setTaaEnabled(bool);
     bool isTaaEnabled() const;
+    std::uint64_t getSubmittedDrawCount() const override;
     float getLastGpuFrameMilliseconds() const;
     std::size_t getHzbLevelCount() const;
     bool isIndirectDrawSupported() const;

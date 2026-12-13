@@ -30,6 +30,7 @@
 !/tests/
 /tests/*
 !/tests/render_stability_test.cpp
+!/tests/render_audit_test.cpp
 !/tests/material_system_test.cpp
 !/tests/material_render_test.cpp
 !/tests/engine_test.cpp

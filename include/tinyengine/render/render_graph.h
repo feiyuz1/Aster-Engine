@@ -52,6 +52,7 @@ struct RenderGraphResourceDesc
 // 编译阶段计算出的逻辑资源生存期；生存期不重叠的瞬时资源可以共用 aliasSlot。
 struct RenderGraphResourceLifetime
 {
+    // 下标指向 GetExecutionOrder() 中的位置，而非 addPass 返回的声明索引。
     std::size_t firstPass = 0;
     std::size_t lastPass = 0;
     std::uint32_t aliasSlot = 0;
@@ -60,6 +61,8 @@ struct RenderGraphResourceLifetime
 struct RenderGraphPassDesc
 {
     std::string name;
+    // 读取声明位置之前最近一次写入的版本。首次写入前，导入资源读旧值，内部资源等待首个写者。
+    // 同一通道不能通过读取尚未初始化的内部资源来完成它的首次写入。
     std::vector<RenderGraphResourceHandle> reads;
     std::vector<RenderGraphResourceHandle> writes;
     std::function<void()> execute;
@@ -88,8 +91,13 @@ class RenderGraph
     bool compile(std::string* error = nullptr);
     /// @brief 执行已准备好的操作。
     /// @param error 可选的错误信息输出；可为空。
+    /// @param passMilliseconds 可选的 CPU 计时输出，按添加通道时的索引存储。
     /// @return 操作成功时返回 `true`，否则返回 `false`。
-    bool execute(std::string* error = nullptr) const;
+    bool execute(std::string* error = nullptr, std::vector<float>* passMilliseconds = nullptr) const;
+    /// @brief 清除持有帧内引用的回调，保留依赖、执行顺序和资源生命周期用于诊断。
+    void releaseCallbacks();
+    /// @brief 按添加顺序读取通道描述，越界时返回空指针。
+    const RenderGraphPassDesc* getPass(std::size_t index) const;
     /// @brief 将对象恢复为初始状态。
     void reset();
 
@@ -107,7 +115,7 @@ class RenderGraph
     /// @brief 获取 `PassCount`。
     /// @return 返回计算得到的数值、数量或索引。
     std::size_t getPassCount() const;
-    /// @brief 获取 `PhysicalResourceCount`。
+    /// @brief 读取图编译器规划的槽位数。后端私有资源及子资源不在此统计内。
     /// @return 返回计算得到的数值、数量或索引。
     std::size_t getPhysicalResourceCount() const;
 

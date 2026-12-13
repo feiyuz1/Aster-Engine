@@ -98,6 +98,7 @@ class SdlGlRenderDevice final : public RenderDevice
     /// @brief 执行指定后处理通道。
     /// @param pass 要执行的渲染通道。
     void executePostProcess(PostProcessPass pass) override;
+    void executeGtao(bool reuseBloomBase) override;
     /// @brief 结束一帧处理并提交最终结果。
     void endFrame() override;
     /// @brief 绘制 `Ui`。
@@ -108,6 +109,7 @@ class SdlGlRenderDevice final : public RenderDevice
     /// @brief 获取 `ResidentGpuBytes`。
     /// @return 返回计算得到的数值、数量或索引。
     std::size_t getResidentGpuBytes() const override;
+    GpuMemoryStats getGpuMemoryStats() const override;
     /// @brief 设置 `GpuMemoryBudget`。
     /// @param bytes 要处理的字节数据或字节数量。
     void setGpuMemoryBudget(std::size_t bytes) override;
@@ -205,6 +207,7 @@ class SdlGlRenderDevice final : public RenderDevice
         // become whole pixel-block jumps after nearest sampling and quantization.
         return isTaaEnabled() && !isRetroPostProcessEnabled();
     }
+    std::uint64_t getSubmittedDrawCount() const override;
     /// @brief 获取 `LastGpuFrameMilliseconds`。
     /// @return 返回计算得到的数值、数量或索引。
     float getLastGpuFrameMilliseconds() const override;
@@ -241,6 +244,7 @@ class SdlGlRenderDevice final : public RenderDevice
 
   private:
     struct Impl;
+    void runPostProcess(PostProcessPass pass, bool reuseBloomBase);
 
   private:
     std::unique_ptr<Impl> m_impl;
