@@ -43,6 +43,8 @@
 /docs/*
 !/docs/guides/
 !/docs/reference/
+# 渲染验收提示词属于临时验收材料，仅保留在本地。
+/docs/guides/render_validation.md
 
 # 引擎基础素材
 !/assets/
